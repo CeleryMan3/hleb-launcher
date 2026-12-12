@@ -8,6 +8,8 @@ build-*/
 *.lib
 *.log
 optimizer_test
+# The one program kept here: built into Hleb (third_party/meshemu-conv/README.md)
+!third_party/meshemu-conv/meshemu-conv.exe
 
 # Your own loading music (assets/SplashAudio.mp3)
 assets/
