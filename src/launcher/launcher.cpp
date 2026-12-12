@@ -1562,6 +1562,11 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         {
             vars.push_back(P + L"PERF_OVERLAY=mini");
             vars.push_back(P + L"PANEL_CORNER=top-right");
+            // Vodka and PascalVODKA write a second rate in brackets after the game's own: what frame generation
+            // shows. Two numbers read as a fault, and there is no switch for it: its colour ("ok") is the panel's
+            // ground. The F10 menu's small "now" beside a setting has that colour too and goes with it.
+            if (P == L"LARP_" && _wcsicmp(RunnerPath().filename().wstring().c_str(), L"vodka.exe") == 0)
+                vars.push_back(L"LARP_OVERLAY_THEME=bg=#15110e;ok=#15110e;accent=#e8ab67");
         }
         if (!g_mods)
             vars.push_back(P + L"NO_MODS=1");
@@ -1650,13 +1655,17 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         bool titled = false;
         double progress = -1.0;        // real share of pipelines made never goes back; < 0 unknown
         double shownProgress = 0.0;    // what the bar shows, easing toward progress
+        long long left = -1, most = 0;      // pipelines still to make, from the runner's frame-rate line (-1: it says none)
+        int noneLeft = 0;                   // how many of those lines in a row had none
+        RECT placed{};                      // where the cover is, and when it was last put on top
+        std::uint64_t raisedAt = 0, notInFrontAt = 0;
         std::uint64_t autoConfirmAt = 0;   // when the game's profile screen gets its confirm key
         bool autoConfirmed = false;
     } g_splash;
 
     void ReadPlayLog()
     {
-        const fs::path path = g_content / L"logs" / RunLogName();
+        const fs::path path = SessionLogFile();   // the log this start writes
         std::error_code ec;
         const std::uintmax_t size = fs::file_size(path, ec);
         if (ec || size <= g_splash.logRead)
@@ -1679,7 +1688,22 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 g_splash.cacheDone = true;
                 g_splash.progress = 1.0;
             }
-            if (lower.find("compil") != std::string::npos || lower.find("pipeline") != std::string::npos)
+            // "... 11 draws/frame; dropped per frame: 0 without a host pipeline (42715 being made)", every 5 s.
+            if (const std::size_t at = lower.find(" being made"); at != std::string::npos)
+            {
+                std::size_t from = at;
+                while (from > 0 && std::isdigit(static_cast<unsigned char>(lower[from - 1])))
+                    --from;
+                if (from < at)
+                {
+                    g_splash.left = std::atoll(lower.c_str() + from);
+                    g_splash.most = std::max(g_splash.most, g_splash.left);
+                    g_splash.noneLeft = g_splash.left <= 20 ? g_splash.noneLeft + 1 : 0;
+                    if (g_splash.most > 20)
+                        g_splash.progress = std::max(g_splash.progress, 1.0 - static_cast<double>(g_splash.left) / static_cast<double>(g_splash.most));
+                }
+            }
+            else if (lower.find("compil") != std::string::npos || lower.find("pipeline") != std::string::npos)
                 g_splash.lastCompileLine = GetTickCount64();
         }
         g_splash.logRead = size;
@@ -1815,7 +1839,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 g_splash.titled = true;
             }
             const std::uint64_t since = GetTickCount64() - (g_splash.lastCompileLine ? g_splash.lastCompileLine : g_splash.start);
-            const bool done = g_splash.cacheDone || (!g_splash.cacheStarted && since > 8000);
+            // A runner that counts them: until none is left (two lines in a row; the first may come before the
+            // game has asked for any). The game takes no key before that either.
+            const bool done = g_splash.cacheDone || g_splash.noneLeft >= 2 || (g_splash.left < 0 && !g_splash.cacheStarted && since > 8000);
             if (g_splash.progress >= 0.0)
                 g_splash.shownProgress += (g_splash.progress - g_splash.shownProgress) * 0.25;   // smooth, never back
             const std::uint64_t now = GetTickCount64();
@@ -1862,8 +1888,13 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 HWND front = GetForegroundWindow();
                 DWORD frontPid = 0;
                 GetWindowThreadProcessId(front, &frontPid);
+                // The game loses the front for a moment while it goes to full screen: only a longer loss counts.
                 const bool gameInFront = !game || frontPid == g_splash.gamePid || front == hwnd;
-                if (!gameInFront || (game && IsIconic(game)))
+                if (gameInFront)
+                    g_splash.notInFrontAt = 0;
+                else if (!g_splash.notInFrontAt)
+                    g_splash.notInFrontAt = now;
+                if ((!gameInFront && now - g_splash.notInFrontAt > 1000) || (game && IsIconic(game)))
                 {
                     if (IsWindowVisible(hwnd))
                         ShowWindow(hwnd, SW_HIDE);
@@ -1871,7 +1902,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 else
                 {
                     RECT target{};
-                    if (game && (GetWindowLongPtrW(game, GWL_STYLE) & WS_CAPTION))
+                    // Full screen and borderless start as a framed window and grow: the whole screen from the
+                    // start, or the cover would jump with it.
+                    if (game && g_display == 1 && (GetWindowLongPtrW(game, GWL_STYLE) & WS_CAPTION))
                     {
                         GetClientRect(game, &target);
                         MapWindowPoints(game, nullptr, reinterpret_cast<POINT*>(&target), 2);
@@ -1882,9 +1915,16 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                         GetMonitorInfoW(MonitorFromWindow(game ? game : hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
                         target = mi.rcMonitor;
                     }
-                    if (!IsWindowVisible(hwnd))
+                    const bool hidden = !IsWindowVisible(hwnd);
+                    if (hidden)
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    SetWindowPos(hwnd, HWND_TOPMOST, target.left, target.top, target.right - target.left, target.bottom - target.top, SWP_NOACTIVATE);
+                    // Moved only when the place changed; on top again twice a second (the game raises itself).
+                    if (hidden || !EqualRect(&target, &g_splash.placed) || now - g_splash.raisedAt > 500)
+                    {
+                        SetWindowPos(hwnd, HWND_TOPMOST, target.left, target.top, target.right - target.left, target.bottom - target.top, SWP_NOACTIVATE);
+                        g_splash.placed = target;
+                        g_splash.raisedAt = now;
+                    }
                 }
             }
         }
