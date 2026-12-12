@@ -40,10 +40,11 @@ Choose one in Settings → Emulator, or let Hleb choose. Each keeps its own shad
 
 | Emulator | Cards |
 |---|---|
-| [Gimzzy](https://git.gtahub.st/gimzzy/GimzzyLarp) | NVIDIA RTX |
 | [Vodka](https://github.com/skuza-oss/vodka) | NVIDIA RTX, processor with AVX2 |
 | [LarpCity](https://github.com/larpcity/larp) | NVIDIA RTX; AMD RX 6000 and newer, Intel Arc B-series with its `-amd` / `-arc` build |
 | [PascalVODKA](https://github.com/CheatoOfficial/pascalvodka) | NVIDIA GTX 10 (6 GB or more), processor with AVX2 |
+
+Already have Gimzzy? Hleb still runs it on NVIDIA RTX cards: put its folder in `Content\runtimes`. Hleb doesn't download or update it.
 
 ### GTX 1080 Ti and other GTX 10 cards
 
@@ -52,7 +53,7 @@ These cards have no mesh shaders, so the other emulators leave most of the world
 - **Settings.** Hleb starts these cards at 50% render size and raises it if there is room. NVIDIA Reflex and far shadows are off, because [measurements on a real GTX 1080 Ti](https://github.com/vp-fraps/pascal-gtx10) gained frames that way.
 - **Driver.** Use NVIDIA driver 582.78 or newer. A GTX 10 player had frequent crashes on a 560 driver and none on 582.78. Hleb warns you if yours is older.
 - **Speed.** GTX 1080 Ti owners report about 18 to 30 real FPS at 1080p, with drops to 10–12 in the heaviest places. Frame generation then fills a 60 Hz screen from that.
-- **First start.** If people or textures are missing, wait for the shaders to finish, then restart the game once or twice.
+- **First start.** People and buildings stay invisible until PascalVODKA has converted their shaders. It did that on one processor thread, which could take over an hour. Hleb swaps in a [multi-threaded build of the same converter](third_party/meshemu-conv): about 7 minutes on 16 threads, mostly during the first loading screen.
 - **Known problems.** Some players still see lights that are too bright and a phone that is hard to read in daylight. These are PascalVODKA's own open issues.
 
 Hleb was tested on a newer card pretending to be a GTX 1080 Ti, not yet on a real one. Reports are welcome: Settings → Logs → Save a report.

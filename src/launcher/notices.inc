@@ -197,7 +197,7 @@
         {
             return {
                 { L"pascal-needed", PascalNeeded() },
-                { L"no-emulator", NoEmulator(L"Gimzzy") },
+                { L"no-emulator", NoEmulator(L"Vodka") },
                 { L"card-cannot", CardCannot(L"NVIDIA GeForce GTX 1050", L"mesh shaders, barycentrics (SV_Barycentrics)", L"it needs 6 GB of video memory or more") },
                 { L"incomplete", EmulatorIncomplete(L"PascalVODKA 0.7.8", L"tools\\meshemu-conv.exe\ntools\\dxcompiler.dll\nD3D12\\D3D12Core.dll\nmeshemu\\skip.txt\nshader-replace", true) },
                 { L"old-driver", OldDriver(L"560.94") },

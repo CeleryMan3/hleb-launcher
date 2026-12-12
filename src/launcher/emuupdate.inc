@@ -15,8 +15,6 @@
         const wchar_t* exe;      // marks the runner's folder inside the zip
     };
     constexpr EmuSource kEmuSources[] = {
-        { L"Gimzzy", L"gimzzy", L"git.gtahub.st", L"/api/v1/repos/gimzzy/GimzzyLarp/releases/latest",
-          L"git.gtahub.st/gimzzy/GimzzyLarp", L"larp.exe" },
         { L"Vodka", L"vodka", L"api.github.com", L"/repos/skuza-oss/vodka/releases/latest",
           L"github.com/skuza-oss/vodka", L"vodka.exe" },
         { L"PascalVODKA", L"pascalvodka", L"api.github.com", L"/repos/CheatoOfficial/pascalvodka/releases/latest",
@@ -105,6 +103,8 @@
                 v.resize(v.size() - 4);
             return std::wstring(e.name) + L" " + v + card;
         }
+        if (_wcsnicmp(folder.c_str(), L"gimzzy-", 7) == 0)   // the player's own copy: used, not downloaded
+            return L"Gimzzy " + folder.substr(7);
         return folder;
     }
 
@@ -305,6 +305,40 @@
         }
         CryptReleaseContext(prov, 0);
         return hex;
+    }
+
+    // PascalVODKA's mesh-shader converter works on one thread: the title's 7,000 mesh shaders took it over 40
+    // minutes here, and a GTX 10 card draws nothing of what is not converted (no people, an empty world). The same
+    // converter on many threads (third_party/meshemu-conv, same output) takes its place, only where the file is the
+    // one it was compared with; a newer one is left alone. The proxy looks for finished conversions all the time.
+    void QuickenConverter(const fs::path& bin)
+    {
+        const fs::path exe = bin / L"meshemu" / L"tools" / L"meshemu-conv.exe";
+        if (Sha256Hex(exe) != "fefb2dc4926b7420054deb0ce0ff181de7000d760dacb6026bc2a6273a3aab8d")
+            return;
+        HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(36), RT_RCDATA);
+        HGLOBAL data = res ? LoadResource(nullptr, res) : nullptr;
+        if (!data)
+            return;
+        fs::path fresh = exe, original = exe;
+        fresh.replace_filename(L"meshemu-conv.new.exe");
+        original.replace_filename(L"meshemu-conv.original.exe");
+        const std::streamsize size = static_cast<std::streamsize>(SizeofResource(nullptr, res));
+        std::ofstream out(fresh, std::ios::binary | std::ios::trunc);
+        out.write(static_cast<const char*>(LockResource(data)), size);
+        out.close();
+        std::error_code ec;
+        bool ok = !out.fail();
+        // Renamed, not overwritten: one left running by the last game keeps its file.
+        ok = ok && MoveFileExW(exe.c_str(), original.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (ok && !MoveFileExW(fresh.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING))
+        {
+            MoveFileExW(original.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+            ok = false;
+        }
+        if (!ok)
+            fs::remove(fresh, ec);
+        LayerLog(ok ? L"mesh converter: the fast one is in place" : L"mesh converter: could not be replaced, the slow one stays");
     }
 
     // Unpacks zip into dir. An entry that would land outside dir (".." or a drive) stops it.

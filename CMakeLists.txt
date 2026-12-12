@@ -21,6 +21,7 @@ set(HLEB_RC "1 ICON \"${ART}/hleb.ico\"
 33 RCDATA \"${ART}/hleb_regular.ttf\"
 34 RCDATA \"${ART}/hleb_bold.ttf\"
 35 RCDATA \"${ART}/hleb_loaf_big.png\"
+36 RCDATA \"${CMAKE_CURRENT_SOURCE_DIR}/third_party/meshemu-conv/meshemu-conv.exe\"
 ")
 # Music while the game loads: your own assets/SplashAudio.mp3, if there is one (silent without).
 set(SPLASH_MUSIC ${CMAKE_CURRENT_SOURCE_DIR}/assets/SplashAudio.mp3)

@@ -1505,8 +1505,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         const fs::path runner = RunnerPath(), title = GameDir() / kGameExe;
         if (!fs::exists(runner))
         {
-            // Gimzzy on an NVIDIA RTX card, LarpCity (it has builds for them) on AMD and Intel.
-            const std::size_t fit = EmuIndexOf(g_hw.vendor == autoopt::kAmd || g_hw.vendor == autoopt::kIntel ? L"larpcity" : L"gimzzy");
+            // Vodka on an NVIDIA RTX card; LarpCity on AMD and Intel (it has builds for them) and without AVX2.
+            const bool larpcity = g_hw.vendor == autoopt::kAmd || g_hw.vendor == autoopt::kIntel || !g_hw.avx2;
+            const std::size_t fit = EmuIndexOf(larpcity ? L"larpcity" : L"vodka");
             if (const int answer = Ask(notices::NoEmulator(kEmuSources[fit].name)); answer == 0)
                 GetEmulator(fit);
             else if (answer == 1)
@@ -3673,7 +3674,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     // --save-report: Settings > Logs > Save a report, without the window.
     if (wcsstr(GetCommandLineW(), L"--save-report"))
         return SaveReport().empty() ? 1 : 0;
-    // --emu-update <gimzzy|vodka|pascalvodka|larpcity|all>: Settings > Emulator's update rows without the window:
+    // --emu-update <vodka|pascalvodka|larpcity|all>: Settings > Emulator's update rows without the window:
     // checks each, installs what is newer, writes Content\logs\emu-update.txt (exit code 0 when nothing failed).
     if (const wchar_t* t = wcsstr(GetCommandLineW(), L"--emu-update"))
     {

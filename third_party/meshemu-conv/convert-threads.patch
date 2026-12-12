@@ -1,0 +1,117 @@
+diff --git a/meshemu/conv/src/main.rs b/meshemu/conv/src/main.rs
+index cc59bc2..9ccd3b7 100644
+--- a/meshemu/conv/src/main.rs
++++ b/meshemu/conv/src/main.rs
+@@ -153,43 +153,87 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
+     })
+ }
+ 
++/// The cache's lock file, opened for this process alone; waits for the process that has it. None (go on without)
++/// where the file cannot be made.
++fn lock_cache(cache: &Path) -> Option<fs::File> {
++    let path = cache.join("convert.lock");
++    let mut open = fs::OpenOptions::new();
++    open.write(true).create(true).truncate(false);
++    #[cfg(windows)]
++    std::os::windows::fs::OpenOptionsExt::share_mode(&mut open, 0);
++    loop {
++        match open.open(&path) {
++            Ok(f) => return Some(f),
++            // ERROR_SHARING_VIOLATION
++            Err(e) if e.raw_os_error() == Some(32) && cfg!(windows) => std::thread::sleep(std::time::Duration::from_millis(500)),
++            Err(_) => return None,
++        }
++    }
++}
++
+ fn convert_main(dump: &Path, cache: &Path) -> Result<(), String> {
+     fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+-    let dxc = Dxc::load(&exe_dir())?;
++    // One converter at a time on a cache: one that outlived its game (it finishes its list) would write the same
++    // files. Held until this process ends; the list is read after, so what the other one made is skipped.
++    let _lock = lock_cache(cache);
+     let mut pairs: Vec<String> = fs::read_dir(dump).map_err(|e| format!("{}: {e}", dump.display()))?
+         .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".pair").map(String::from))
+         .collect();
+     pairs.sort();
+     // meshemu\corner.txt (next to tools\): the corner VS of each pair too (ABI v11).
+     let corner = exe_dir().join("..").join("corner.txt").exists() || env_set("MESHEMU_CORNER");
+-    let (mut ok, mut fail) = (0, 0);
+-    for pair in pairs {
+-        let parts: Vec<&str> = pair.split('_').collect();
+-        if parts.len() > 2 {
+-            println!("skip {pair}: amplification shader");
+-            fail += 1;
+-            continue;
+-        }
+-        match guarded(|| convert_pair(&dxc, dump, cache, parts[0], parts[1])) {
+-            Ok(line) => {
+-                if !line.is_empty() {
+-                    println!("{line}");
+-                }
+-                ok += 1;
+-                if corner {
+-                    match guarded(|| corner_pair(&dxc, dump, cache, cache, parts[0], parts[1])) {
+-                        Ok(line) if line.is_empty() => {}
+-                        Ok(line) => println!("{line}"),
+-                        Err(e) => println!("FAIL corner {pair}: {e}"),
++    // A title that makes thousands of mesh pipelines at once (one thread took over 40 minutes for 7,000 pairs, and
++    // what is not converted is not drawn): three quarters of the threads, or MESHEMU_JOBS.
++    let jobs = std::env::var("MESHEMU_JOBS").ok().and_then(|n| n.parse().ok())
++        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() * 3 / 4));
++    let next = AtomicUsize::new(0);
++    let (ok, fail) = (AtomicUsize::new(0), AtomicUsize::new(0));
++    let load_err = Mutex::new(None);
++    std::thread::scope(|s| {
++        for _ in 0..jobs.max(1).min(pairs.len().max(1)) {
++            s.spawn(|| {
++                let dxc = match Dxc::load(&exe_dir()) {
++                    Ok(d) => d,
++                    Err(e) => {
++                        *load_err.lock().unwrap() = Some(e);
++                        return;
++                    }
++                };
++                loop {
++                    let Some(pair) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) else { return };
++                    let parts: Vec<&str> = pair.split('_').collect();
++                    if parts.len() > 2 {
++                        println!("skip {pair}: amplification shader");
++                        fail.fetch_add(1, Ordering::Relaxed);
++                        continue;
++                    }
++                    match guarded(|| convert_pair(&dxc, dump, cache, parts[0], parts[1])) {
++                        Ok(line) => {
++                            if !line.is_empty() {
++                                println!("{line}");
++                            }
++                            ok.fetch_add(1, Ordering::Relaxed);
++                            if corner {
++                                match guarded(|| corner_pair(&dxc, dump, cache, cache, parts[0], parts[1])) {
++                                    Ok(line) if line.is_empty() => {}
++                                    Ok(line) => println!("{line}"),
++                                    Err(e) => println!("FAIL corner {pair}: {e}"),
++                                }
++                            }
++                        }
++                        Err(e) => {
++                            println!("FAIL {pair}: {e}");
++                            fail.fetch_add(1, Ordering::Relaxed);
++                        }
+                     }
+                 }
+-            }
+-            Err(e) => {
+-                println!("FAIL {pair}: {e}");
+-                fail += 1;
+-            }
++            });
+         }
++    });
++    if let Some(e) = load_err.lock().unwrap().take() {
++        return Err(e);
+     }
++    let (ok, fail) = (ok.into_inner(), fail.into_inner());
+     println!("{ok} converted, {fail} failed");
+     Ok(())
+ }

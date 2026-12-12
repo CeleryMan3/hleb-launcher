@@ -350,6 +350,8 @@
             ShellExecuteW(g_main, L"explore", (g_content / L"runtimes" / now).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
+    void QuickenConverter(const fs::path& bin);   // emuupdate.inc
+
     bool GateAllowsStart()
     {
         ProbeHardware();
@@ -366,6 +368,8 @@
                     missing += (missing.empty() ? L"" : L"\n") + std::wstring(f);
             if (!missing.empty())
                 OfferReinstall(missing);
+            else
+                QuickenConverter(bin);
             return missing.empty();   // whole: what a GTX 10 card lacks is emulated
         }
         // Vodka without its replacement shaders exits at once with "no replacement shaders" (vodka #21, #136, #476).
