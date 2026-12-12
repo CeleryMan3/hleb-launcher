@@ -18,7 +18,7 @@
 
 ## Play
 
-1. Put `Hleb Launcher.exe` in a folder of its own and start it. It finds the game on any drive.
+1. Download the zip from [Releases](https://github.com/CeleryMan3/hleb-launcher/releases/latest), unzip it into a folder of its own and start `Hleb Launcher.exe`. It finds the game on any drive.
 2. Settings → Emulator: install one with a click, or unzip your own into `Content\runtimes`.
 3. Press **Continue**.
 
