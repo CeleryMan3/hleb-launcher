@@ -134,7 +134,8 @@
         wchar_t b[32];
         swprintf_s(b, code >= 0x80000000 ? L"0x%08X" : L"%u", code);
         end.code = b;
-        end.crashed = code != 199 && (code >= 0xC0000000 || (code != 0 && !end.error.empty()));
+        // 0x887A0005 (the graphics device lost) and 0xC... (Windows' own); 3: abort(), with nothing in the log.
+        end.crashed = code >= 0x80000000 || code == 3 || (code != 0 && code != 199 && !end.error.empty());
         std::error_code ec;
         fs::create_directories(LogsDir(), ec);
         const bool fresh = !fs::exists(SessionsFile(), ec);
