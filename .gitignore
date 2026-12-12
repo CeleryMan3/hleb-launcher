@@ -1,0 +1,26 @@
+# Build output
+build/
+build-*/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.log
+optimizer_test
+
+# Your own loading music (assets/SplashAudio.mp3)
+assets/
+
+# Never game files, saves or local settings
+Content/
+data/
+saves/
+*.rpf
+*.xvd
+launcher.ini
+options.ini
+settings.ini
+
+# Local notes
+TODO.md

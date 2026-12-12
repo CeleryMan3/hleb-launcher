@@ -1,0 +1,82 @@
+<p align="center">
+  <img src="docs/hleb/icon.png" width="112" alt="Hleb icon">
+</p>
+
+<h1 align="center">hleb</h1>
+
+<p align="center">
+  A one-button game launcher. You press Play; it finds the game, picks the settings and keeps tuning them.
+</p>
+
+<p align="center">
+  <img src="docs/hleb/menu.png" width="49%" alt="Hleb main menu">
+  <img src="docs/hleb/settings.png" width="49%" alt="Hleb settings, Display section">
+</p>
+
+> Unofficial fan project. Not affiliated with, endorsed by or connected to Rockstar Games or Take-Two Interactive.
+> No game files are included: you need your own, legally obtained copy of the game.
+
+## Play
+
+1. Put `Hleb Launcher.exe` in a folder of its own and start it. It finds the game on any drive.
+2. Settings → Emulator: install one with a click, or unzip your own into `Content\runtimes`.
+3. Press **Continue**.
+
+The first start prepares shaders and takes a while. After each session, Hleb adjusts the settings for the next one, so play at least two minutes in the world.
+
+## What it does
+
+- **Finds the game.** It searches every drive for `game_scarlett_master.exe` and remembers the folder. Settings → Game lets you pick another folder or search again.
+- **Picks the settings.** From your graphics card, video memory, processor and screen, it chooses the console profile, upscaler, render scale, texture detail and frame cap.
+- **Keeps tuning.** It reads each session's frame rate and lowers or raises the settings for the next start. When the processor is the limit, it trims crowds, traffic and draw distance, and keeps a change only if it adds at least 5%.
+- **Avoids known crashes.** It raises the NVIDIA driver's shader memory once, applies the emulators' published crash workarounds, and checks an emulator's files before starting it.
+- **Installs and updates emulators.** Settings → Emulator downloads each one's newest release from its own page, checks it and replaces the old version. No git or build tools. Your saves, settings, key bindings and shader cache stay.
+- **Keeps your saves apart.** Settings → Save game switches between your own progress and a 100% save. Switching never deletes either one. Your saves are backed up before a start, the last five kept.
+- **Helps when something breaks.** Settings → Logs lists your last sessions with their frame rate, and saves a report zip for a bug report: no saves, no game files, your user name removed.
+- **Keyboard and mouse, or a controller.** Both work in the launcher and in the game. English, French, Russian, Italian, Spanish and German.
+
+## Emulators
+
+Choose one in Settings → Emulator, or let Hleb choose. Each keeps its own shader cache and its own learned settings.
+
+| Emulator | Cards |
+|---|---|
+| [Gimzzy](https://git.gtahub.st/gimzzy/GimzzyLarp) | NVIDIA RTX |
+| [Vodka](https://github.com/skuza-oss/vodka) | NVIDIA RTX, processor with AVX2 |
+| [LarpCity](https://github.com/larpcity/larp) | NVIDIA RTX; AMD RX 6000 and newer, Intel Arc B-series with its `-amd` / `-arc` build |
+| [PascalVODKA](https://github.com/CheatoOfficial/pascalvodka) | NVIDIA GTX 10 (6 GB or more), processor with AVX2 |
+
+### GTX 1080 Ti and other GTX 10 cards
+
+These cards have no mesh shaders, so the other emulators leave most of the world undrawn. Hleb picks PascalVODKA on them by itself, with FSR, NVIDIA Reflex and frame generation paced to your screen.
+
+- **Speed.** GTX 1080 Ti owners report about 18 to 30 real FPS at 1080p, with drops to 10–12 in the heaviest places. Frame generation then fills a 60 Hz screen from that.
+- **First start.** If people or textures are missing, wait for the shaders to finish, then restart the game once or twice.
+- **Known problems.** Some players still see lights that are too bright and a phone that is hard to read in daylight. These are PascalVODKA's own open issues.
+
+Hleb was tested on a newer card pretending to be a GTX 1080 Ti, not yet on a real one. Reports are welcome: Settings → Logs → Save a report.
+
+Cards older than that can't draw the game, and Hleb says so before it starts.
+
+## Build
+
+Visual Studio 2022 or clang-cl with the Windows SDK, plus CMake and Ninja:
+
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+The output is `build/out/Hleb Launcher.exe`.
+
+Tests for the optimizer:
+
+```
+g++ -std=c++20 -I src/launcher tests/optimizer_test.cpp -o optimizer_test && ./optimizer_test
+```
+
+## License
+
+GPL-3.0, see [LICENSE](LICENSE).
+
+<sub>Hleb started from the launcher of [VI-AIO](https://github.com/elaaabozak/VI-AIO) by elaaabozak. It uses [miniz](https://github.com/richgel999/miniz) (MIT) and the Onest typeface (OFL).</sub>

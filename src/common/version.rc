@@ -1,0 +1,32 @@
+// Version information shown in the file's Properties > Details.
+#include <winver.h>
+#include "version.h"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION HLEB_VERSION_MAJOR,HLEB_VERSION_MINOR,HLEB_VERSION_PATCH,0
+PRODUCTVERSION HLEB_VERSION_MAJOR,HLEB_VERSION_MINOR,HLEB_VERSION_PATCH,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Hleb"
+            VALUE "FileDescription", "Hleb Launcher"
+            VALUE "FileVersion", HLEB_VERSION_STR
+            VALUE "InternalName", "Hleb Launcher.exe"
+            VALUE "LegalCopyright", "GPL-3.0. Not affiliated with Rockstar Games or Take-Two Interactive."
+            VALUE "OriginalFilename", "Hleb Launcher.exe"
+            VALUE "ProductName", "Hleb Launcher"
+            VALUE "ProductVersion", HLEB_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

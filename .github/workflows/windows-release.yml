@@ -1,0 +1,48 @@
+name: Windows build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Optimizer tests
+        shell: bash
+        run: g++ -std=c++20 -I src/launcher tests/optimizer_test.cpp -o optimizer_test && ./optimizer_test
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $exe = "build/out/Hleb Launcher.exe"
+          if (!(Test-Path $exe)) { throw "Hleb Launcher.exe was not produced" }
+          Compress-Archive -Path $exe, README.md, LICENSE -DestinationPath Hleb-Launcher-Windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hleb-Launcher-Windows-x64
+          path: Hleb-Launcher-Windows-x64.zip
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Hleb-Launcher-Windows-x64.zip
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
