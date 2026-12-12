@@ -5,7 +5,7 @@
 //   1. Gate: the D3D12 features the emulators refuse to start without (mesh shaders at SM 6.6, barycentrics,
 //      enhanced barriers, DXR). A card without them is told so before anything starts.
 //   2. Ladder: eight rungs of console mode (Series S/X) and upscaler render scale, lightest first.
-//      The first rung comes from the card's memory; texture detail and the streaming budget too.
+//      The first rung comes from the card's memory (50% at most on a GTX 10 card); texture detail and the streaming budget too.
 //   3. Learning: each normal session, the emulator's own frame-rate line (every 5 s in its log) is read at
 //      the next Play. Steady world play only: loading, menus and shader building are left out.
 //      Below the target: one rung down. Plenty of headroom: one rung up, never into a rung that
@@ -13,7 +13,7 @@
 //      the ladder stops going down: lowering the picture would cost image and gain no frames.
 //   4. Lighter world: when the ladder can do no more (the CPU is the limit, or the lightest rung still
 //      misses), up to two steps of what the runtime offers beyond the picture size: fewer people and
-//      cars and a shorter draw distance (Vodka), less ray tracing (Gimzzy). Each step is measured like a
+//      cars and a shorter draw distance (Vodka; draw distance only on PascalVODKA), less ray tracing (Gimzzy). Each step is measured like a
 //      rung: one that gains under 5% is undone and not tried again.
 //   5. Once settled: the frame-rate cap the measured lows can hold (60, 40 on 120/240 Hz, else 30).
 #pragma once
@@ -108,11 +108,19 @@ namespace autoopt
     constexpr int kTop = static_cast<int>(kLadder.size()) - 1;
     constexpr int kLastSeriesS = 3;
 
+    // A card the usual runtimes cannot draw the world on (Gate), which a runtime that emulates mesh shaders
+    // (PascalVODKA's meshemu) can.
+    inline bool NeedsMeshEmulation(const Caps& c) { return c.read && (!c.mesh || !c.barycentrics); }
+
     // The first rung tried, from the card's memory (the emulators' guide: 16 GB+ Series X,
     // 12 GB Series S or X with a budget, 8-10 GB Series S, 6 GB Series S at performance).
+    // A GTX 10 card has the memory but not the speed: a GTX 1080 Ti made 20-22 FPS in the city at 58%, the card
+    // the limit, and 7-9% more at 50% (vp-fraps/pascal-gtx10, docs/NOTES.md). It starts at 50% at most.
     inline int StartRung(const Hardware& h)
     {
         const std::uint64_t gb = (h.vramMB + 512) / 1024;
+        if (NeedsMeshEmulation(h.caps))
+            return gb >= 6 ? 1 : 0;
         if (gb >= 15)
             return 5;
         if (gb >= 11)
@@ -150,9 +158,23 @@ namespace autoopt
         return VendorOf(h.gpu, h.vendor) == kNvidia && n.find("rtx") != std::string::npos ? "dlss" : "fsr";
     }
 
-    // A card the usual runtimes cannot draw the world on (Gate), which a runtime that emulates mesh shaders
-    // (PascalVODKA's meshemu) can.
-    inline bool NeedsMeshEmulation(const Caps& c) { return c.read && (!c.mesh || !c.barycentrics); }
+    // NVIDIA's own driver number (58278 for 582.78) from the version Windows gives, 32.0.15.8278: its last five
+    // digits. 0 when it is not one.
+    inline int NvidiaDriver(const std::string& windowsVersion)
+    {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (std::sscanf(windowsVersion.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || d > 9999)
+            return 0;
+        const int n = static_cast<int>(c % 10 * 10000 + d);
+        return n >= 10000 ? n : 0;
+    }
+    // The driver a GTX 10 player reported stable, after frequent crashes on 560 (cicicitroen/pascal-gtx10 #23).
+    constexpr int kGtx10Driver = 58278;
+    inline bool OldGtx10Driver(const Hardware& h, const std::string& windowsVersion)
+    {
+        const int n = NvidiaDriver(windowsVersion);
+        return NeedsMeshEmulation(h.caps) && VendorOf(h.gpu, h.vendor) == kNvidia && n > 0 && n < kGtx10Driver;
+    }
 
     // Why such a card still cannot use PascalVODKA ("" when it can): it is built for NVIDIA GTX 10 (AMD cards
     // crash in their driver's shader compiler), its authors report 6 GB of video memory or more working, and
@@ -408,7 +430,8 @@ namespace autoopt
         s.fingerprint = fingerprint;
         s.rung = StartRung(h);
         s.cap = 60;   // uncapped enough to see headroom while learning
-        s.lastNote = "first start: " + std::string(kLadder[s.rung].name) + " chosen from " + std::to_string((h.vramMB + 512) / 1024) + " GB of video memory";
+        s.lastNote = "first start: " + std::string(kLadder[s.rung].name) + " chosen " +
+                     (NeedsMeshEmulation(h.caps) ? std::string("for a GTX 10 card") : "from " + std::to_string((h.vramMB + 512) / 1024) + " GB of video memory");
         return s;
     }
 

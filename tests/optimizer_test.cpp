@@ -123,6 +123,33 @@ int main()
         CHECK(StartRung(h) == 2);
         h.vramMB = 6144;
         CHECK(StartRung(h) == 1);
+        // GTX 10 (no mesh shaders): the memory, not the speed. 50% at most.
+        Hardware ten;
+        ten.gpu = "NVIDIA GeForce GTX 1080 Ti";
+        ten.vendor = kNvidia;
+        ten.vramMB = 11264;
+        CHECK(StartRung(ten) == 3);   // card not read: by its memory
+        ten.caps.read = true;
+        CHECK(StartRung(ten) == 1);
+        CHECK(Fresh(ten, "x").lastNote.find("GTX 10") != std::string::npos);
+        // Holding 30 with room there still climbs.
+        CHECK(LearnForCard(Fresh(ten, "x"), Steady(60, 46, 6, 40, true), ten).rung == 2);
+        ten.vramMB = 8192;
+        CHECK(StartRung(ten) == 1);
+        ten.vramMB = 4096;
+        CHECK(StartRung(ten) == 0);
+        // Its driver: NVIDIA's number is the last five digits of Windows'.
+        CHECK(NvidiaDriver("32.0.15.8278") == 58278);
+        CHECK(NvidiaDriver("27.21.14.5671") == 45671);
+        CHECK(NvidiaDriver("32.0.15.6094") == 56094);
+        CHECK(NvidiaDriver("n/a") == 0 && NvidiaDriver("") == 0 && NvidiaDriver("6.14.10.99999") == 0);
+        CHECK(OldGtx10Driver(ten, "32.0.15.6094"));
+        CHECK(!OldGtx10Driver(ten, "32.0.15.8278"));
+        CHECK(!OldGtx10Driver(ten, "32.0.15.8301"));
+        CHECK(!OldGtx10Driver(ten, "n/a"));
+        Hardware rtx = ten;
+        rtx.caps.mesh = rtx.caps.barycentrics = true;
+        CHECK(!OldGtx10Driver(rtx, "32.0.15.6094"));   // only said for GTX 10
         CHECK(StreamBudget(true, 16303, 0) == 3977);
         CHECK(StreamBudget(false, 16303, 0) == 6236);
         CHECK(StreamBudget(true, 8192, 0) == 2500);
@@ -461,7 +488,7 @@ int main()
         ti.caps.mesh = false;
         Hardware rtx = ti;
         rtx.vramMB = 16303;
-        rtx.caps.mesh = true;
+        rtx.caps.mesh = rtx.caps.barycentrics = true;
         Hardware r3070 = rtx;
         r3070.vramMB = 8192;
         Hardware r4070 = rtx;
@@ -490,7 +517,7 @@ int main()
     {
         Hardware rtx;
         rtx.vramMB = 16303;
-        rtx.caps.read = rtx.caps.mesh = true;
+        rtx.caps.read = rtx.caps.mesh = rtx.caps.barycentrics = true;
         const auto capped = [](double busy) {
             std::vector<Interval> v(60);
             for (Interval& x : v)

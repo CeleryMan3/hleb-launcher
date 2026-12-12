@@ -754,6 +754,7 @@ namespace
     int g_music = 50;                       // the music's volume, 0..100 (Settings)
     bool g_fps = false;                     // the FPS counter in the game's top right corner (Settings)
     bool g_mods = true;                     // launcher.ini mods=: off gives the emulator LARP_NO_MODS
+    std::wstring g_driverTold;              // the old NVIDIA driver already warned about (optimizer.inc, OldDriverAllowsStart)
     bool g_debug = false;                   // debug mode: the full performance panel (profiler) and the log file
     bool g_logs = false;                    // Content\logs\game.log written (Settings > Logs; off: only its frame-rate lines and errors)
     void LayerLog(const std::wstring& text);   // Content\logs\Hleb-Launcher.log
@@ -811,6 +812,8 @@ namespace
                 g_logs = line.find("on") != std::string::npos;
             else if (line.rfind("mods=", 0) == 0)
                 g_mods = line.find("off") == std::string::npos;
+            else if (line.rfind("driver_told=", 0) == 0)
+                g_driverTold = Widen(line.substr(12));
             else if (line.rfind("debug=", 0) == 0)
                 g_debug = line.find("on") != std::string::npos;
             else if (line.rfind("controls=", 0) == 0)
@@ -836,6 +839,8 @@ namespace
         out << "logs=" << (g_logs ? "on" : "off") << "\n";
         out << "mods=" << (g_mods ? "on" : "off") << "\n";
         out << "debug=" << (g_debug ? "on" : "off") << "\n";
+        if (!g_driverTold.empty())
+            out << "driver_told=" << Narrow(g_driverTold) << "\n";
         WriteWhole(PrefsFile(), out.str());
     }
 
@@ -1450,6 +1455,11 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         if (!GateAllowsStart())
         {
             g_status = T(L"This graphics card cannot draw the game (Settings > Auto-optimize).", L"Cette carte graphique ne peut pas afficher le jeu (Réglages > Optimisation auto).");
+            return false;
+        }
+        if (!OldDriverAllowsStart())
+        {
+            g_status = T(L"Install the NVIDIA driver, then press Play.", L"Installez le pilote NVIDIA, puis appuyez sur Jouer.");
             return false;
         }
         if (g_auto)

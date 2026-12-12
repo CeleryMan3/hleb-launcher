@@ -7,6 +7,7 @@
     // player's file stays as it is. Off: the launcher's and the F10 menu's settings, as before.
     autoopt::Hardware g_hw;
     std::wstring g_hwDriver;
+    bool g_hwDriverPretend = false;
     bool g_hwProbed = false;
     autoopt::State g_opt;
     bool g_optLoaded = false;
@@ -143,6 +144,12 @@
             h.caps.read = true;
             h.caps.mesh = h.caps.barycentrics = false;
             h.caps.rtTier = std::min(h.caps.rtTier, 10);
+            // HLEB_PRETEND_DRIVER=32.0.15.6094: its driver too (560.94), to see the old-driver message.
+            if (wchar_t d[32]{}; GetEnvironmentVariableW(L"HLEB_PRETEND_DRIVER", d, 32))
+            {
+                g_hwDriver = d;
+                g_hwDriverPretend = true;
+            }
         }
         g_hw = h;
         LayerLog(L"auto: " + Widen(h.gpu) + L", " + std::to_wstring(h.vramMB) + L" MB, driver " + g_hwDriver + L", caps " +
@@ -220,7 +227,9 @@
             g_opt.driver = driver;
             SaveAutoState();
         }
-        else if (g_opt.fingerprint != fp || g_opt.rung < 0)
+        // Chosen by an older Hleb that started higher on this card, and never played: this one's start.
+        else if (std::error_code ec; g_opt.fingerprint != fp || g_opt.rung < 0 ||
+                 (g_opt.sessions == 0 && g_opt.memStep == 0 && g_opt.rung > autoopt::StartRung(g_hw) && !fs::exists(PerfLogFile(), ec)))
         {
             const std::string last = g_opt.lastLog;
             g_opt = autoopt::Fresh(g_hw, fp);
@@ -388,6 +397,41 @@
         return MessageBoxW(g_main, text.c_str(), kAppTitle, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
     }
 
+    // "560.94" when a GTX 10 card has a driver older than the one reported stable there, else "". Not under Wine:
+    // the version it gives is not the driver's.
+    std::wstring OldDriver()
+    {
+        ProbeHardware();
+        const std::string version = Narrow(g_hwDriver);
+        if ((OnWine() && !g_hwDriverPretend) || !autoopt::OldGtx10Driver(g_hw, version))
+            return {};
+        const int n = autoopt::NvidiaDriver(version);
+        wchar_t text[16];
+        swprintf_s(text, L"%d.%02d", n / 100, n % 100);
+        return text;
+    }
+    std::wstring OldDriverText(const std::wstring& version)
+    {
+        return T(L"Your NVIDIA driver is ", L"Votre pilote NVIDIA est le ") + version +
+               T(L". On a GTX 10 card, a player had frequent crashes with a 560 driver and none with 582.78: install 582.78 or newer.",
+                 L". Sur une carte GTX 10, un joueur avait des plantages fréquents avec un pilote 560 et aucun avec le 582.78 : installez le 582.78 ou plus récent.");
+    }
+    // Said once per driver, before a start. False: the player went to NVIDIA's page instead of playing.
+    bool OldDriverAllowsStart()
+    {
+        const std::wstring version = OldDriver();
+        if (version.empty() || version == g_driverTold)
+            return true;
+        g_driverTold = version;
+        WritePrefs();
+        const std::wstring text = OldDriverText(version) + T(L"\n\nOpen NVIDIA's driver page now? No starts the game.",
+                                                             L"\n\nOuvrir la page des pilotes NVIDIA maintenant ? Non lance le jeu.");
+        if (MessageBoxW(g_main, text.c_str(), kAppTitle, MB_YESNO | MB_ICONWARNING) != IDYES)
+            return true;
+        ShellExecuteW(g_main, L"open", L"https://www.nvidia.com/en-us/drivers/", nullptr, nullptr, SW_SHOWNORMAL);
+        return false;
+    }
+
     // Before a start: learn from the last session, then the console mode and frame-rate cap the launcher
     // passes itself (g_seriesS, g_rate: options.ini and the command line).
     void AutoBeforeLaunch()
@@ -424,6 +468,8 @@
     // Lighter-world steps (optimizer_core.hpp, 4.): what each runtime offers beyond the picture size.
     //   Vodka:  1 = draw distance 80%, crowds and traffic 75%; 2 = 60%, 50% and 50% (its own live settings,
     //           which cut the CPU's simulation and draw calls).
+    //   PascalVODKA: draw distance only. There the card is the limit, and fewer people and cars changed nothing
+    //           measurable on a GTX 1080 Ti (vp-fraps/pascal-gtx10, docs/NOTES.md).
     //   Gimzzy: 1 = ray tracing reduced, 2 = off (its options.ini's ray_tracing).
     // None when the player's own extra-env.txt already sets them (it wins: the step would change nothing).
     struct ExtraStep
@@ -434,6 +480,8 @@
     std::vector<ExtraStep> ExtraStepsOfRunner()
     {
         const std::wstring exe = RunnerPath().filename().wstring();
+        if (_wcsicmp(exe.c_str(), L"vodka.exe") == 0 && OnMeshEmulation())
+            return { { L"DRAW_SCALE", { L"0.8", L"0.6" } } };
         if (_wcsicmp(exe.c_str(), L"vodka.exe") == 0)
             return { { L"DRAW_SCALE", { L"0.8", L"0.6" } }, { L"CROWD_DENSITY", { L"0.75", L"0.5" } }, { L"TRAFFIC_DENSITY", { L"0.75", L"0.5" } } };
         // Gimzzy's larp.exe reads LARP_RAY_TRACING; LarpCity's larp.exe does not (nor the densities): no steps.
@@ -460,6 +508,8 @@
         if (level <= 0)
             return {};
         const std::wstring exe = RunnerPath().filename().wstring();
+        if (_wcsicmp(exe.c_str(), L"vodka.exe") == 0 && OnMeshEmulation())
+            return level == 1 ? T(L"draw distance 80%", L"distance d'affichage 80 %") : T(L"draw distance 60%", L"distance d'affichage 60 %");
         if (_wcsicmp(exe.c_str(), L"vodka.exe") == 0)
             return level == 1 ? T(L"draw distance 80%, crowds and traffic 75%", L"distance d'affichage 80 %, foule et trafic 75 %")
                               : T(L"draw distance 60%, crowds and traffic 50%", L"distance d'affichage 60 %, foule et trafic 50 %");
@@ -521,9 +571,9 @@
                 vars.push_back(L"LARP_FG_HUDLESS=1");
                 vars.push_back(L"LARP_FG_TURN_RESET=8");
             }
-            // NVIDIA Reflex (the driver's own, GTX 900 and newer): each tick reads the pad as late as the card
-            // can take its frame. What frame generation adds in delay, this takes back. Boost: as tested there.
-            vars.push_back(L"LARP_REFLEX=boost");
+            // NVIDIA Reflex off: measured on a GTX 1080 Ti, about 5% more frames at 58% render size and none lost
+            // at 40%; boost cost 1.5% (vp-fraps/pascal-gtx10, docs/NOTES.md). Written out: the runner's default is on.
+            vars.push_back(L"LARP_REFLEX=off");
         }
         if (P == L"LARP_" && g_opt.extra > 0 && ExtraStepsOffered() > 0)
             for (const ExtraStep& e : ExtraStepsOfRunner())
@@ -863,7 +913,9 @@
                      (g_opt.phase == autoopt::Phase::Searching
                           ? T(L" while the real rate is measured", L" pendant la mesure du rythme réel")
                           : T(L", the real rate held at ", L", rythme réel tenu à ") + std::to_wstring(fg.cap) + T(L" so they land evenly", L" pour un affichage régulier")) +
-                     T(L". Reflex is on.\n\n", L". Reflex est activé.\n\n");
+                     L".\n\n";
+            if (const std::wstring old = OldDriver(); !old.empty())
+                s += T(L"Old NVIDIA driver (", L"Ancien pilote NVIDIA (") + old + T(L"): install 582.78 or newer.\n\n", L") : installez le 582.78 ou plus récent.\n\n");
         }
         else if (!autoopt::GateOf(g_hw.caps).ok)
         {

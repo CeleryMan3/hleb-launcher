@@ -48,8 +48,10 @@ Choose one in Settings → Emulator, or let Hleb choose. Each keeps its own shad
 
 ### GTX 1080 Ti and other GTX 10 cards
 
-These cards have no mesh shaders, so the other emulators leave most of the world undrawn. Hleb picks PascalVODKA on them by itself, with FSR, NVIDIA Reflex and frame generation paced to your screen.
+These cards have no mesh shaders, so the other emulators leave most of the world undrawn. Hleb picks PascalVODKA on them by itself, with FSR and frame generation paced to your screen.
 
+- **Settings.** Hleb starts these cards at 50% render size and raises it if there is room. NVIDIA Reflex and far shadows are off, because [measurements on a real GTX 1080 Ti](https://github.com/vp-fraps/pascal-gtx10) gained frames that way.
+- **Driver.** Use NVIDIA driver 582.78 or newer. A GTX 10 player had frequent crashes on a 560 driver and none on 582.78. Hleb warns you if yours is older.
 - **Speed.** GTX 1080 Ti owners report about 18 to 30 real FPS at 1080p, with drops to 10–12 in the heaviest places. Frame generation then fills a 60 Hz screen from that.
 - **First start.** If people or textures are missing, wait for the shaders to finish, then restart the game once or twice.
 - **Known problems.** Some players still see lights that are too bright and a phone that is hard to read in daylight. These are PascalVODKA's own open issues.
