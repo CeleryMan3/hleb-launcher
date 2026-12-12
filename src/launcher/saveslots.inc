@@ -54,7 +54,8 @@
             return true;
         if (FindGamePid())
         {
-            g_status = T(L"Close the game before changing the save.", L"Fermez le jeu avant de changer de sauvegarde.");
+            if (Ask(notices::CloseGameFirst()) == 0)
+                ShowGame();
             return false;
         }
         std::error_code ec;
@@ -75,7 +76,7 @@
             return true;
         };
         const auto failed = [&] {
-            g_status = T(L"The saves could not be moved (a file is in use?).", L"Les sauvegardes n'ont pas pu être déplacées (un fichier est utilisé ?).");
+            Ask(notices::SaveNotSwitched());
             return false;
         };
         if (fs::exists(park, ec))
@@ -151,7 +152,11 @@
             {
                 fs::remove_all(next, ec);
                 putBack();
-                g_status = T(L"No 100% save found: put it in Content\\saves-100.", L"Aucune sauvegarde 100 % : placez-la dans Content\\saves-100.");
+                if (Ask(notices::NoFullSave()) == 0)
+                {
+                    fs::create_directories(FullSaveSource(), ec);
+                    ShellExecuteW(g_main, L"explore", FullSaveSource().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
                 return false;
             }
         }

@@ -141,8 +141,10 @@
 
     // Settings > Game: search the drives again (the folder found replaces the one in use). False while a
     // search is already running.
+    bool g_searchAsked = false;   // the player waits for its answer (SearchFollowUp)
     bool SearchGameAgain()
     {
+        g_searchAsked = true;
         if (g_gameSearching.exchange(true))
             return false;
         std::thread([] {

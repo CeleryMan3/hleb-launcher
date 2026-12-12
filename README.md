@@ -19,8 +19,7 @@
 ## Play
 
 1. Download the zip from [Releases](https://github.com/CeleryMan3/hleb-launcher/releases/latest), unzip it into a folder of its own and start `Hleb Launcher.exe`. It finds the game on any drive.
-2. Settings → Emulator: install one with a click, or unzip your own into `Content\runtimes`.
-3. Press **Continue**.
+2. Press Play. The first time, Hleb offers to install the emulator that fits your graphics card. You can also choose one in Settings → Emulator, or unzip your own into `Content\runtimes`.
 
 The first start prepares shaders and takes a while. After each session, Hleb adjusts the settings for the next one, so play at least two minutes in the world.
 
@@ -32,7 +31,7 @@ The first start prepares shaders and takes a while. After each session, Hleb adj
 - **Avoids known crashes.** It raises the NVIDIA driver's shader memory once, applies the emulators' published crash workarounds, and checks an emulator's files before starting it.
 - **Installs and updates emulators.** Settings → Emulator downloads each one's newest release from its own page, checks it and replaces the old version. No git or build tools. Your saves, settings, key bindings and shader cache stay.
 - **Keeps your saves apart.** Settings → Save game switches between your own progress and a 100% save. Switching never deletes either one. Your saves are backed up before a start, the last five kept.
-- **Helps when something breaks.** Settings → Logs lists your last sessions with their frame rate, and saves a report zip for a bug report: no saves, no game files, your user name removed.
+- **Helps when something breaks.** Each message says what happened in plain words and has a button that fixes it or takes you there. Settings → Logs lists your last sessions with their frame rate, and saves a report zip for a bug report: no saves, no game files, your user name removed.
 - **Keyboard and mouse, or a controller.** Both work in the launcher and in the game. English, French, Russian, Italian, Spanish and German.
 
 ## Emulators

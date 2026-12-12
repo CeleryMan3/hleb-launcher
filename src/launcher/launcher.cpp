@@ -604,6 +604,7 @@ namespace
         return fs::exists(app, ec) || !fs::exists(g_content / L"bin", ec) ? app : g_content / L"bin";
     }
     std::wstring g_status;
+#include "notices.inc"
     HWND g_main = nullptr;
     HANDLE g_runner = nullptr;
 
@@ -1336,20 +1337,14 @@ namespace
 
     bool g_nvAskedThisRun = false;
 
-    void EnsureNvidiaHeap(const fs::path& runner)
+    // False: the player went back to the menu instead of answering.
+    bool EnsureNvidiaHeap(const fs::path& runner)
     {
         if (g_nvAskedThisRun || NvidiaHeapState(runner) != 0)
-            return;
+            return true;
         g_nvAskedThisRun = true;
-        const int answer = MessageBoxW(
-            g_main,
-            T(L"NVIDIA graphics card: the driver's shader memory is still at 512 MB, which can make the game crash (\"Device Lost\").\n\n"
-              L"Raise it now? (once, Windows asks for administrator rights; it only changes this game's NVIDIA profile)",
-              L"Carte graphique NVIDIA : la mémoire des shaders du pilote est encore à 512 Mo, ce qui peut faire planter le jeu (« Device Lost »).\n\n"
-              L"L'augmenter maintenant ? (une seule fois, Windows demande les droits administrateur ; ça ne change que le profil NVIDIA de ce jeu)"),
-            kAppTitle, MB_YESNO | MB_ICONINFORMATION);
-        if (answer != IDYES)
-            return;
+        if (const int answer = Ask(notices::ShaderMemory()); answer != 0)
+            return answer > 0;
         SHELLEXECUTEINFOW sei{ sizeof(sei) };
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;
         sei.hwnd = g_main;
@@ -1368,6 +1363,7 @@ namespace
         g_status = NvidiaHeapState(runner) == 1 ? T(L"NVIDIA shader memory raised.", L"Mémoire des shaders NVIDIA augmentée.")
                                                 : T(L"NVIDIA setting not applied (administrator rights refused?).",
                                                     L"Réglage NVIDIA non appliqué (droits administrateur refusés ?).");
+        return true;
     }
 
     fs::path ExtractMusic();
@@ -1416,21 +1412,67 @@ namespace
     }
 
 std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "PascalVODKA 0.7.8"
+    void ShowEmulators(std::size_t row = SIZE_MAX);              // Settings > Emulator, on that emulator's row
+    std::size_t EmuIndexOf(const std::wstring& folder);          // emuupdate.inc
+    void GetEmulator(std::size_t i, bool again = false);
+    void ShowGame();
+    void Play(HWND hwnd);
+    void RefreshAutoValues();
 #include "optimizer.inc"
 #include "saveslots.inc"
 #include "emuupdate.inc"
 #include "logs.inc"
 
+    void ShowGame()
+    {
+        if (HWND game = GameWindow(FindGamePid()))
+            SetForegroundWindow(game);
+    }
+
+    // The folder of the game, chosen by the player. A folder without it: said, and asked again.
+    bool AskWhereTheGameIs(const Notice& first)
+    {
+        if (const int answer = Ask(first); answer != 0)
+        {
+            if (answer == 1 && SearchGameAgain())
+                g_status = T(L"Looking for the game on this PC, one moment...", L"Recherche du jeu sur ce PC, un instant...");
+            return false;
+        }
+        for (;;)
+        {
+            bool picked = false;
+            if (AskForGameDir(g_main, &picked))
+                return true;
+            if (!picked || Ask(notices::WrongFolder()) != 0)
+                return false;
+        }
+    }
+
+    // On the window's thread: a search the player asked for has ended.
+    void SearchFollowUp()
+    {
+        if (!g_searchAsked || g_gameSearching)
+            return;
+        g_searchAsked = false;
+        if (!GameDir().empty() || AskWhereTheGameIs(notices::GameNotFound()))
+            g_status = T(L"Game folder set.", L"Dossier du jeu enregistré.");
+        else if (!g_searchAsked)
+            g_status.clear();
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
+
     bool Launch()
     {
         if (FindGamePid())
         {
-            g_status = T(L"The game is already running.", L"Le jeu est déjà lancé.");
+            if (Ask(notices::AlreadyRunning()) == 0)
+                ShowGame();
             return false;
         }
         if (g_emuInstalling)
         {
-            g_status = T(L"An emulator is being installed: play when it is done.", L"Un émulateur est en cours d'installation : jouez quand c'est fini.");
+            if (Ask(notices::StillInstalling()) == 0)
+                ShowEmulators();
             return false;
         }
         if (GameDir().empty())
@@ -1440,23 +1482,17 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 g_status = T(L"Looking for the game on this PC, one moment...", L"Recherche du jeu sur ce PC, un instant...");
                 return false;
             }
-            if (!AskForGameDir(g_main))
-            {
-                g_status = T(L"Game not found: choose the folder with game_scarlett_master.exe.", L"Jeu introuvable : choisissez le dossier avec game_scarlett_master.exe.");
+            if (!AskWhereTheGameIs(notices::GameNotFound()))
                 return false;
-            }
         }
         if (GameDir() != g_content && !LinkTitleDatabase(GameDir()))
         {
-            g_status = T(L"Could not link the game's data\\ttdb into Content\\data.", L"Impossible de lier data\\ttdb du jeu dans Content\\data.");
+            Ask(notices::DataNotLinked());
             return false;
         }
         UpdateGameDir();
         if (!GateAllowsStart())
-        {
-            g_status = T(L"This graphics card cannot draw the game (Settings > Auto-optimize).", L"Cette carte graphique ne peut pas afficher le jeu (Réglages > Optimisation auto).");
             return false;
-        }
         if (!OldDriverAllowsStart())
         {
             g_status = T(L"Install the NVIDIA driver, then press Play.", L"Installez le pilote NVIDIA, puis appuyez sur Jouer.");
@@ -1467,17 +1503,25 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         WriteOptions();
         const fs::path content = g_content, bin = BinDir();
         const fs::path runner = RunnerPath(), title = GameDir() / kGameExe;
-        if (!fs::exists(runner) || !fs::exists(title))
+        if (!fs::exists(runner))
         {
-            if (fs::exists(runner))
-                RememberGameDir({});   // gone: the next Play searches again or asks
-            g_status = fs::exists(runner) ? T(L"Game not found: it moved or was deleted. Press Play again to choose its folder.",
-                                              L"Jeu introuvable : il a été déplacé ou supprimé. Rappuyez sur Jouer pour choisir son dossier.")
-                                          : T(L"No emulator installed: Settings > Emulator installs one.",
-                                              L"Aucun émulateur installé : Paramètres > Émulateur en installe un.");
+            // Gimzzy on an NVIDIA RTX card, LarpCity (it has builds for them) on AMD and Intel.
+            const std::size_t fit = EmuIndexOf(g_hw.vendor == autoopt::kAmd || g_hw.vendor == autoopt::kIntel ? L"larpcity" : L"gimzzy");
+            if (const int answer = Ask(notices::NoEmulator(kEmuSources[fit].name)); answer == 0)
+                GetEmulator(fit);
+            else if (answer == 1)
+                ShowEmulators();
             return false;
         }
-        EnsureNvidiaHeap(runner);   // NVIDIA: the shader heap at 2048 MiB (asks once if needed)
+        if (!fs::exists(title))
+        {
+            RememberGameDir({});   // gone
+            if (AskWhereTheGameIs(notices::GameMoved()))
+                return Launch();
+            return false;
+        }
+        if (!EnsureNvidiaHeap(runner))   // NVIDIA: the shader heap at 2048 MiB (asks once if needed)
+            return false;
         std::error_code ec;
         fs::create_directories(content / L"cache", ec);
         fs::create_directories(content / L"data", ec);
@@ -1574,11 +1618,13 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         PROCESS_INFORMATION pi{};
         const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, block.data(),
                                        content.c_str(), &si, &pi);
+        const DWORD why = GetLastError();
         if (log != INVALID_HANDLE_VALUE)
             CloseHandle(log);
         if (!ok)
         {
-            g_status = T(L"Could not start the game (error ", L"Impossible de lancer le jeu (erreur ") + std::to_wstring(GetLastError()) + L").";
+            if (Ask(notices::StartFailed(runner.filename().wstring(), why)) == 0)
+                ShellExecuteW(g_main, L"explore", bin.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return false;
         }
         AllowSetForegroundWindow(pi.dwProcessId);
@@ -2904,6 +2950,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
     Anim g_tileAnim[4];
     int g_tileFocus = 0, g_rightFocus = 3;
 
+#include "notice_view.inc"
+
+
     std::wstring TileLabel(int i)
     {
         switch (i)
@@ -3000,13 +3049,17 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         {
         case Screen::Menu:
             PaintMenu(dc);
-            DrawHints(dc, client, T(L"Select", L"Choisir"), T(L"Quit", L"Quitter"));
+            if (!NoticeOpen())
+                DrawHints(dc, client, T(L"Select", L"Choisir"), T(L"Quit", L"Quitter"));
             break;
         case Screen::Settings:
             PaintSettings(dc);
-            DrawHints(dc, client, nullptr, T(L"Back", L"Retour"));
+            if (!NoticeOpen())
+                DrawHints(dc, client, nullptr, T(L"Back", L"Retour"));
             break;
         }
+        if (NoticeOpen())
+            PaintNotice(dc, client);
         ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
         BitBlt(target, 0, 0, window.right, window.bottom, dc, 0, 0, SRCCOPY);
         SelectObject(dc, oldFrame);
@@ -3096,6 +3149,14 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                         g_rowAnim[i].hover = static_cast<int>(i) == g_rowFocus ? 1.0f : 0.0f;
                     Snap(hwnd, dir, (L"settings-" + TabName(t)).c_str());
                 }
+        g_screen = Screen::Menu;
+        for (const auto& [name, notice] : notices::All())
+        {
+            g_notice = NoticeView{};
+            g_notice.n = &notice;
+            Snap(hwnd, dir, (std::wstring(L"notice-") + name).c_str());
+            g_notice.n = nullptr;
+        }
     }
 
     // --- Actions ---------------------------------------------------------------------------
@@ -3109,9 +3170,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             bool picked = false;
             if (AskForGameDir(hwnd, &picked))
                 g_status = T(L"Game folder set.", L"Dossier du jeu enregistré.");
-            else if (picked)
-                g_status = T(L"No game_scarlett_master.exe in that folder: the game folder is unchanged.",
-                             L"Pas de game_scarlett_master.exe dans ce dossier : le dossier du jeu n'a pas changé.");
+            else if (picked && Ask(notices::WrongFolder()) == 0)
+                return GameRowAction(hwnd, k);
         }
         else if (k == RowKind::GameSearch)
             g_status = SearchGameAgain() ? T(L"Looking for the game on this PC...", L"Recherche du jeu sur ce PC...")
@@ -3119,8 +3179,10 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         else if (k == RowKind::LogReport)
         {
             const fs::path zip = SaveReport();
-            g_status = zip.empty() ? std::wstring(T(L"The report could not be written.", L"Le rapport n'a pas pu être écrit."))
-                                   : T(L"Saved: ", L"Enregistré : ") + zip.filename().wstring();
+            if (zip.empty())
+                Ask(notices::ReportNotSaved());
+            else
+                g_status = T(L"Saved: ", L"Enregistré : ") + zip.filename().wstring();
             if (!zip.empty())
                 ShellExecuteW(hwnd, nullptr, L"explorer.exe", (L"/select,\"" + zip.wstring() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
         }
@@ -3182,6 +3244,12 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
     {
         if (act == Act::None)
             return;
+        if (NoticeOpen())
+        {
+            NoticeAct(act);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
         // Settings: LB / RB (PgUp / PgDn) go from one section's tab to the next.
         if (g_screen == Screen::Settings && (act == Act::PrevTab || act == Act::NextTab))
         {
@@ -3286,8 +3354,32 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
 
 #include "debug_overlay.inc"
 
+    // Settings > Emulator, on one emulator's own row (its update row) when given. Without the window: Hleb is
+    // started again, on that page.
+    void ShowEmulators(std::size_t row)
+    {
+        if (!g_main)
+        {
+            wchar_t exe[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            const std::wstring args = row < kEmuCount ? std::wstring(L"--get-emulator ") + kEmuSources[row].prefix : L"--screen settings";
+            ShellExecuteW(nullptr, L"open", exe, args.c_str(), nullptr, SW_SHOWNORMAL);
+            return;
+        }
+        ShowScreen(g_main, Screen::Settings);
+        for (int t = 0; t < TabCount(); ++t)
+            if (TabName(t) == L"emulator")
+                ShowTab(t);
+        for (int i = 0; i < static_cast<int>(g_rows.size()); ++i)
+            if (g_rows[i].kind == RowKind::EmuUpdate && g_rows[i].option == row)
+                g_rowFocus = i;
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
+
     LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
+        if (NoticeOpen() && NoticeMessage(hwnd, msg, wp, lp))
+            return msg == WM_SETCURSOR ? TRUE : 0;
         switch (msg)
         {
         case WM_DPICHANGED:
@@ -3414,7 +3506,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 if (const int i = RowAt(pt); i >= 0)
                 {
                     g_rowFocus = i;
-                    const Row& row = g_rows[i];
+                    const Row row = g_rows[i];   // a copy: a notice may open and the rows change under it
                     const RECT v = ValueRect(RowRect(i));
                     if (row.kind == RowKind::EmuUpdate)
                     {
@@ -3496,6 +3588,11 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 }
                 if (moved)
                     InvalidateRect(hwnd, nullptr, FALSE);
+                if (!NoticeOpen() && IsWindowVisible(hwnd))
+                {
+                    EmuFollowUp(hwnd);
+                    SearchFollowUp();
+                }
                 return 0;
             }
             if (wp == debugview::kTimer)
@@ -3508,10 +3605,10 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 KillTimer(hwnd, kSaveTimer);
                 if (g_iniDirty)
                 {
-                    const bool saved = SaveSettingsIni();
-                    if (!saved)
-                        g_status = T(L"Could not save settings.ini.", L"Impossible d'enregistrer settings.ini.");
-                    else if (g_status != AutoOffText())   // that message stays
+                    bool saved = SaveSettingsIni();
+                    while (!saved && Ask(notices::SettingsNotSaved()) == 0)
+                        saved = SaveSettingsIni();
+                    if (saved && g_status != AutoOffText())   // that message stays
                         g_status = T(L"Saved automatically.", L"Enregistré automatiquement.");
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -3523,10 +3620,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         case WM_ERASEBKGND:
             return 1;
         case WM_CLOSE:
-            if (g_emuInstalling &&
-                MessageBoxW(hwnd, T(L"An emulator is being installed. Close anyway? The old version stays until the new one is in place.",
-                                    L"Un émulateur est en cours d'installation. Fermer quand même ? L'ancienne version reste jusqu'à ce que la nouvelle soit en place."),
-                            kAppTitle, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) != IDYES)
+            if (g_emuInstalling && Ask(notices::CloseWhileInstalling()) != 1)
                 return 0;
             break;
         case WM_DESTROY:
@@ -3603,7 +3697,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
                 {
                     std::lock_guard<std::mutex> lock(g_emuLock);
                     g_emu[i].state = EmuState::Failed;
-                    g_emu[i].error = L"close the game first";
+                    g_emu[i].error = L"Close the game first.";
                     continue;
                 }
                 InstallEmulator(i);
@@ -3615,8 +3709,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         std::ofstream out(g_content / L"logs" / L"emu-update.txt", std::ios::trunc);
         for (std::size_t i = 0; i < kEmuCount; ++i)
         {
-            out << Narrow(kEmuSources[i].name) << ": " << Narrow(EmuValue(i)) << "\n";
+            out << Narrow(kEmuSources[i].name) << ": " << Narrow(EmuValue(i));
             std::lock_guard<std::mutex> lock(g_emuLock);
+            out << (g_emu[i].error.empty() ? "" : " (" + Narrow(g_emu[i].error) + ")") << "\n";
             failed = failed || g_emu[i].state == EmuState::Failed;
         }
         return failed ? 1 : 0;
@@ -3737,6 +3832,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         ShowScreen(hwnd, Screen::Settings);
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
+    g_noticesOn = true;
+    // --get-emulator <name>: Settings > Emulator, and that one installed (after a notice without this window).
+    if (const wchar_t* t = wcsstr(cmd, L"--get-emulator "))
+        if (const std::size_t i = EmuIndexOf(Trim(t + 15)); i < kEmuCount)
+            GetEmulator(i);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)

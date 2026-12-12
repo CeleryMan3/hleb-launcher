@@ -336,8 +336,20 @@
         return 1;
     }
 
-    // The card cannot draw this game: said before the start. Yes starts anyway (a runner may learn
-    // a way around it), No (the default) stays in the launcher.
+    // The card or the emulator cannot draw this game: said before the start, with what to do about it.
+    // A card that lacks the hardware may start anyway (a runner may learn a way around it).
+    void OfferReinstall(const std::wstring& files)
+    {
+        const std::wstring now = ActiveRuntime();
+        const std::size_t i = EmuIndexOf(now);
+        if (Ask(notices::EmulatorIncomplete(EmuTitle(now), files, i != SIZE_MAX)) != 0)
+            return;
+        if (i != SIZE_MAX)
+            GetEmulator(i, true);
+        else
+            ShellExecuteW(g_main, L"explore", (g_content / L"runtimes" / now).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+
     bool GateAllowsStart()
     {
         ProbeHardware();
@@ -351,50 +363,32 @@
             std::error_code ec;
             for (const wchar_t* f : { L"tools\\meshemu-conv.exe", L"tools\\dxcompiler.dll", L"D3D12\\D3D12Core.dll", L"meshemu\\skip.txt", L"shader-replace" })
                 if (!fs::exists(bin / f, ec))
-                    missing += L"\n  - " + std::wstring(f);
-            if (missing.empty())
-                return true;   // a GTX 10 card on a mesh-emulating runtime: what it lacks is emulated
-            const std::wstring text = ActiveRuntime() +
-                                      T(L" is incomplete; these files are missing:", L" est incomplet ; ces fichiers manquent :") + missing +
-                                      T(L"\n\nWithout them the world is not drawn. Unzip PascalVODKA again into Content\\runtimes.",
-                                        L"\n\nSans eux le monde n'est pas affiché. Décompressez PascalVODKA à nouveau dans Content\\runtimes.");
-            MessageBoxW(g_main, text.c_str(), kAppTitle, MB_OK | MB_ICONERROR);
-            return false;
+                    missing += (missing.empty() ? L"" : L"\n") + std::wstring(f);
+            if (!missing.empty())
+                OfferReinstall(missing);
+            return missing.empty();   // whole: what a GTX 10 card lacks is emulated
         }
         // Vodka without its replacement shaders exits at once with "no replacement shaders" (vodka #21, #136, #476).
         if (const fs::path runner = RunnerPath(); _wcsicmp(runner.filename().wstring().c_str(), L"vodka.exe") == 0)
             if (std::error_code ec; !fs::exists(runner.parent_path() / L"shader-replace", ec))
             {
-                const std::wstring text = ActiveRuntime() + T(L" is incomplete: its shader-replace folder is missing. Unzip it again into Content\\runtimes.",
-                                                              L" est incomplet : son dossier shader-replace manque. Décompressez-le à nouveau dans Content\\runtimes.");
-                MessageBoxW(g_main, text.c_str(), kAppTitle, MB_OK | MB_ICONERROR);
+                OfferReinstall(L"shader-replace");
                 return false;
             }
         if (gate.ok)
             return true;
+        if (CanUseMeshEmulation())
+        {
+            if (Ask(notices::PascalNeeded()) == 0)
+                GetEmulator(EmuIndexOf(L"pascalvodka"));
+            return false;
+        }
         std::wstring missing;
         for (const std::string& m : gate.missing)
-            missing += L"\n  - " + Widen(m);
-        const std::string misfit = autoopt::MeshEmulationMisfit(g_hw);
-        const std::wstring emulation =
-            misfit.empty()
-                ? T(L"A GTX 10 card can still play with a runtime that emulates them: put PascalVODKA in Content\\runtimes and Hleb uses it "
-                    L"by itself (about 20 to 30 real FPS on a GTX 1080 Ti).",
-                    L"Une carte GTX 10 peut quand même jouer avec un runtime qui les émule : mettez PascalVODKA dans Content\\runtimes et "
-                    L"Hleb l'utilise tout seul (environ 20 à 30 FPS réels sur une GTX 1080 Ti).")
-                : T(L"PascalVODKA, the runtime that emulates them on GTX 10 cards, cannot help here: ",
-                    L"PascalVODKA, le runtime qui les émule sur les cartes GTX 10, ne peut pas aider ici : ") + Widen(misfit) + L".";
-        const std::wstring text =
-            T(L"This graphics card cannot draw the game: ", L"Cette carte graphique ne peut pas afficher le jeu : ") + Widen(g_hw.gpu) +
-            T(L"\n\nIt lacks these hardware features, which every emulator for RTX and RX cards needs:",
-              L"\n\nIl lui manque ces fonctions matérielles, nécessaires à chaque émulateur pour cartes RTX et RX :") +
-            missing +
-            T(L"\n\nNo setting can make up for them: most of the world would not be drawn. Cards that have them: NVIDIA RTX 20 and newer, "
-              L"AMD RX 6000 and newer, Intel Arc.\n\n",
-              L"\n\nAucun réglage ne les remplace : la plus grande partie du monde ne serait pas affichée. Cartes qui les ont : NVIDIA RTX 20 et plus "
-              L"récentes, AMD RX 6000 et plus récentes, Intel Arc.\n\n") +
-            emulation + T(L"\n\nStart anyway?", L"\n\nLancer quand même ?");
-        return MessageBoxW(g_main, text.c_str(), kAppTitle, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+            missing += (missing.empty() ? L"" : L", ") + Widen(m);
+        // A card with no mesh shaders that PascalVODKA would suit, but for one thing; nothing to say for other brands.
+        const std::string misfit = CardNeedsMeshEmulation() && g_hw.vendor == autoopt::kNvidia ? autoopt::MeshEmulationMisfit(g_hw) : std::string();
+        return Ask(notices::CardCannot(Widen(g_hw.gpu), missing, Widen(misfit))) == 1;
     }
 
     // "560.94" when a GTX 10 card has a driver older than the one reported stable there, else "". Not under Wine:
@@ -410,12 +404,6 @@
         swprintf_s(text, L"%d.%02d", n / 100, n % 100);
         return text;
     }
-    std::wstring OldDriverText(const std::wstring& version)
-    {
-        return T(L"Your NVIDIA driver is ", L"Votre pilote NVIDIA est le ") + version +
-               T(L". On a GTX 10 card, a player had frequent crashes with a 560 driver and none with 582.78: install 582.78 or newer.",
-                 L". Sur une carte GTX 10, un joueur avait des plantages fréquents avec un pilote 560 et aucun avec le 582.78 : installez le 582.78 ou plus récent.");
-    }
     // Said once per driver, before a start. False: the player went to NVIDIA's page instead of playing.
     bool OldDriverAllowsStart()
     {
@@ -424,10 +412,8 @@
             return true;
         g_driverTold = version;
         WritePrefs();
-        const std::wstring text = OldDriverText(version) + T(L"\n\nOpen NVIDIA's driver page now? No starts the game.",
-                                                             L"\n\nOuvrir la page des pilotes NVIDIA maintenant ? Non lance le jeu.");
-        if (MessageBoxW(g_main, text.c_str(), kAppTitle, MB_YESNO | MB_ICONWARNING) != IDYES)
-            return true;
+        if (const int answer = Ask(notices::OldDriver(version)); answer != 0)
+            return answer > 0;
         ShellExecuteW(g_main, L"open", L"https://www.nvidia.com/en-us/drivers/", nullptr, nullptr, SW_SHOWNORMAL);
         return false;
     }
@@ -919,10 +905,12 @@
         }
         else if (!autoopt::GateOf(g_hw.caps).ok)
         {
-            s += T(L"This card lacks mesh shaders or barycentrics: the game cannot draw its world on it, whatever the settings.",
-                   L"Cette carte n'a pas de mesh shaders ou de barycentriques : le jeu ne peut pas y afficher son monde, quels que soient les réglages.");
-            if (CardNeedsMeshEmulation() && !autoopt::MeshEmulationMisfit(g_hw).empty())
-                s += T(L" PascalVODKA cannot help: ", L" PascalVODKA ne peut pas aider : ") + Widen(autoopt::MeshEmulationMisfit(g_hw)) + L".";
+            if (CanUseMeshEmulation())
+                s += T(L"This card needs PascalVODKA, an emulator made for GTX 10 cards. Press Play and Hleb installs it.",
+                       L"Cette carte a besoin de PascalVODKA, un émulateur conçu pour les cartes GTX 10. Appuyez sur Jouer et Hleb l'installe.");
+            else
+                s += T(L"This card lacks features the game needs, so no setting can make it run.",
+                       L"Il manque à cette carte des fonctions nécessaires au jeu : aucun réglage ne peut le faire tourner.");
             return s;
         }
         const autoopt::Rung& r = autoopt::kLadder[static_cast<std::size_t>(g_opt.rung)];

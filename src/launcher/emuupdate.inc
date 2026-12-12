@@ -42,6 +42,22 @@
     EmuInfo g_emu[kEmuCount];
     std::atomic<bool> g_emuBusy{ false }, g_emuChecked{ false };
     std::atomic<bool> g_emuInstalling{ false };   // Play waits, and closing asks first
+    std::atomic<int> g_emuFailed{ -1 };           // an install that just failed, not said yet
+    int g_emuWanted = -1;                         // the one a notice's button asked for, until it is in
+    bool g_emuAgain = false;                      // ... installed even when that version is there already
+
+    const wchar_t* BrokenDownload()
+    {
+        return T(L"The download is damaged, so nothing was installed. Try again.", L"Le fichier téléchargé est abîmé : rien n'a été installé. Réessayez.");
+    }
+    // "pascalvodka-0.7.8" or "pascalvodka" -> its place in kEmuSources (SIZE_MAX: not one of them).
+    std::size_t EmuIndexOf(const std::wstring& folder)
+    {
+        for (std::size_t i = 0; i < kEmuCount; ++i)
+            if (const std::size_t n = wcslen(kEmuSources[i].prefix); _wcsnicmp(folder.c_str(), kEmuSources[i].prefix, n) == 0 && (folder.size() == n || folder[n] == L'-'))
+                return i;
+        return SIZE_MAX;
+    }
 
     std::wstring EmuSuffix(std::size_t i)
     {
@@ -237,8 +253,8 @@
                 if (!got || status != 200 || tag.empty())
                 {
                     e.state = EmuState::Failed;
-                    e.error = status == 403 || status == 429 ? T(L"busy, try later", L"site saturé, plus tard")
-                                                             : T(L"could not reach its page", L"sa page ne répond pas");
+                    e.error = status == 403 || status == 429 ? T(L"Its page is busy. Try again in a few minutes.", L"Sa page est saturée. Réessayez dans quelques minutes.")
+                                                             : T(L"Its page didn't answer. Check your internet connection, then try again.", L"Sa page ne répond pas. Vérifiez votre connexion internet, puis réessayez.");
                     continue;
                 }
                 if (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V'))
@@ -247,7 +263,7 @@
                 if (!PickAsset(i, body, &e.url, &e.size, &e.sha256))
                 {
                     e.state = EmuState::Failed;
-                    e.error = T(L"no Windows download in its latest release", L"pas de version Windows dans sa dernière sortie");
+                    e.error = T(L"Its newest release has no Windows download. Try again later.", L"Sa dernière sortie n'a pas de version Windows. Réessayez plus tard.");
                     continue;
                 }
                 e.state = folder.empty() ? EmuState::Missing : VersionParts(e.latest) > VersionParts(version) ? EmuState::Available : EmuState::Current;
@@ -413,6 +429,13 @@
     void EmuInstalledHere(LPARAM lp)
     {
         std::unique_ptr<EmuMove> move(reinterpret_cast<EmuMove*>(lp));
+        if (move->from.empty())
+        {
+            // The first of its kind here: the settings are worked out again for the emulator now in use.
+            g_optLoaded = false;
+            RefreshAutoValues();
+            return;
+        }
         if (!move->from.empty() && _wcsicmp(g_runtime.c_str(), move->from.c_str()) == 0)
         {
             g_runtime = move->to;
@@ -447,6 +470,7 @@
                 std::lock_guard<std::mutex> lock(g_emuLock);
                 g_emu[i].state = EmuState::Failed;
                 g_emu[i].error = why;
+                g_emuFailed = static_cast<int>(i);   // said on the window's thread (EmuFollowUp)
                 g_emuInstalling = false;
                 g_emuBusy = false;
                 EmuNotify();
@@ -477,30 +501,31 @@
                 });
                 out.close();
                 if (!ok || status != 200)
-                    return fail(T(L"the download stopped", L"le téléchargement s'est arrêté"));
+                    return fail(T(L"The download stopped. Check your internet connection, then try again.", L"Le téléchargement s'est arrêté. Vérifiez votre connexion internet, puis réessayez."));
                 if (info.size && got != info.size)
-                    return fail(T(L"the download is incomplete", L"le téléchargement est incomplet"));
+                    return fail(T(L"The download stopped. Check your internet connection, then try again.", L"Le téléchargement s'est arrêté. Vérifiez votre connexion internet, puis réessayez."));
             }
             setStep(T(L"Checking", L"Vérification"));
             if (!info.sha256.empty() && _stricmp(Sha256Hex(zip).c_str(), info.sha256.c_str()) != 0)
             {
                 fs::remove_all(work, ec);
-                return fail(T(L"the download does not match its checksum: not installed", L"le fichier ne correspond pas à sa somme de contrôle : non installé"));
+                return fail(BrokenDownload());
             }
             setStep(T(L"Unpacking", L"Décompression"));
             const fs::path unpacked = work / L"unpacked";
             std::wstring error;
             if (!Unzip(zip, unpacked, &error))
             {
+                LayerLog(L"emulator update: " + error);
                 fs::remove_all(work, ec);
-                return fail(error);
+                return fail(BrokenDownload());
             }
             fs::remove(zip, ec);
             const fs::path runner = FindRunnerDir(unpacked, kEmuSources[i].exe);
             if (runner.empty())
             {
                 fs::remove_all(work, ec);
-                return fail(std::wstring(T(L"no ", L"pas de ")) + kEmuSources[i].exe + T(L" in the download", L" dans le téléchargement"));
+                return fail(BrokenDownload());
             }
             const fs::path old = info.installed.empty() ? fs::path() : runtimes / info.installed;
             if (std::wstring(kEmuSources[i].exe) == L"vodka.exe" && !fs::exists(runner / L"meshemu", ec))
@@ -510,8 +535,8 @@
                 if (!fs::exists(runner / L"D3D12" / L"D3D12Core.dll", ec))
                 {
                     fs::remove_all(work, ec);
-                    return fail(T(L"Vodka's Direct3D 12 runtime could not be fetched (PowerShell needed)",
-                                  L"le runtime Direct3D 12 de Vodka n'a pas pu être téléchargé (PowerShell requis)"));
+                    return fail(T(L"Its Direct3D 12 files couldn't be downloaded. Check your internet connection, and that PowerShell is allowed on this PC.",
+                                  L"Ses fichiers Direct3D 12 n'ont pas pu être téléchargés. Vérifiez votre connexion internet, et que PowerShell est autorisé sur ce PC."));
                 }
             }
             setStep(T(L"Installing", L"Installation"));
@@ -522,8 +547,13 @@
                 if (!OwnRuntimeFolder(dest))
                 {
                     fs::remove_all(work, ec);
-                    return fail(name + T(L" is already there", L" existe déjà"));
+                    return fail(Fill(T(L"Its folder, {}, is a link to somewhere else, so Hleb left it alone. Remove it from the emulators folder, then try again.",
+                                       L"Son dossier, {}, est un lien vers un autre endroit : Hleb n'y a pas touché. Retirez-le du dossier des émulateurs, puis réessayez."), name));
                 }
+                // The same version again: the player's own keys go along.
+                for (const wchar_t* keys : { L"bindings.ini", L"controls.ini" })
+                    if (fs::exists(dest / keys, ec))
+                        fs::copy_file(dest / keys, runner / keys, fs::copy_options::overwrite_existing, ec);
                 fs::remove_all(dest, ec);
             }
             // Antivirus still reads the new files for a moment: tried again for 10 seconds.
@@ -537,7 +567,8 @@
             if (ec)
             {
                 fs::remove_all(work, ec);
-                return fail(T(L"could not move it into Content\\runtimes", L"impossible de le placer dans Content\\runtimes"));
+                return fail(T(L"Windows didn't let Hleb put it in the emulators folder. An antivirus may still be checking it: wait a minute, then try again.",
+                              L"Windows n'a pas laissé Hleb le placer dans le dossier des émulateurs. Un antivirus le vérifie peut-être encore : attendez une minute, puis réessayez."));
             }
             fs::remove_all(work, ec);
             // The old version's shader cache and learnt settings carry over; its folder goes.
@@ -570,6 +601,8 @@
                 g_emu[i].installed = name;
                 g_emu[i].percent = -1;
             }
+            if (info.installed.empty() && g_main)
+                SendMessageW(g_main, kEmuInstalled, 0, reinterpret_cast<LPARAM>(new EmuMove{ {}, name }));
             g_emuInstalling = false;
             g_emuBusy = false;
             EmuNotify();
@@ -594,7 +627,7 @@
         case EmuState::Working:
             return e.step + (e.percent >= 0 ? L" " + std::to_wstring(e.percent) + L" %" : L"...");
         case EmuState::Done: return version + T(L"  ·  installed", L"  ·  installé");
-        case EmuState::Failed: return now + L"  ·  " + e.error;
+        case EmuState::Failed: return now + T(L"  ·  failed", L"  ·  échec");
         default: return now + T(L"  ·  check for updates", L"  ·  chercher une mise à jour");
         }
     }
@@ -611,7 +644,8 @@
             return;
         if (FindGamePid())
         {
-            g_status = T(L"Close the game before updating an emulator.", L"Fermez le jeu avant de mettre à jour un émulateur.");
+            if (Ask(notices::CloseGameFirst()) == 0)
+                ShowGame();
             return;
         }
         if (s == EmuState::Available || s == EmuState::Missing)
@@ -620,9 +654,83 @@
             CheckEmulators();
     }
 
+    // A notice's button: emulator i, installed now. Its page is read first, then EmuFollowUp goes on.
+    void GetEmulator(std::size_t i, bool again)
+    {
+        if (i >= kEmuCount)
+            return;
+        ShowEmulators(i);   // the progress is on its row; without the window, Hleb starts again and comes back here
+        if (!g_main)
+            return;
+        g_emuWanted = static_cast<int>(i);
+        g_emuAgain = again;
+        if (!g_emuBusy)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_emuLock);
+                if (g_emu[i].state == EmuState::Failed)
+                    g_emu[i].state = EmuState::Unknown;
+            }
+        }
+    }
+
+    // On the window's thread, between two frames: goes on with the emulator asked for, and says how it ended.
+    void EmuFollowUp(HWND hwnd)
+    {
+        if (const int bad = g_emuFailed.exchange(-1); bad >= 0)
+        {
+            std::wstring why;
+            {
+                std::lock_guard<std::mutex> lock(g_emuLock);
+                why = g_emu[bad].error;
+            }
+            const bool again = g_emuAgain;
+            g_emuWanted = -1;
+            if (Ask(notices::InstallFailed(kEmuSources[bad].name, why)) == 0)
+                GetEmulator(static_cast<std::size_t>(bad), again);
+            return;
+        }
+        if (g_emuWanted < 0 || g_emuBusy)
+            return;
+        const std::size_t i = static_cast<std::size_t>(g_emuWanted);
+        EmuState s;
+        bool known;
+        {
+            std::lock_guard<std::mutex> lock(g_emuLock);
+            s = g_emu[i].state;
+            known = !g_emu[i].url.empty();
+        }
+        if (s == EmuState::Failed)
+        {
+            g_emuFailed = static_cast<int>(i);   // its page could not be read
+            return;
+        }
+        if (s == EmuState::Unknown || (g_emuAgain && !known))
+        {
+            CheckEmulators();
+            return;
+        }
+        if (s == EmuState::Missing || s == EmuState::Available || g_emuAgain)
+        {
+            g_emuAgain = false;
+            InstallEmulator(i);
+            return;
+        }
+        g_emuWanted = -1;   // in
+        if (Ask(notices::Ready(kEmuSources[i].name)) == 0)
+            Play(hwnd);
+    }
+
+    // What its row says when it failed, then what the row does.
     std::wstring EmuAbout(std::size_t i)
     {
-        return std::wstring(T(L"Gets ", L"Récupère ")) + kEmuSources[i].name +
+        std::wstring failed;
+        {
+            std::lock_guard<std::mutex> lock(g_emuLock);
+            if (g_emu[i].state == EmuState::Failed)
+                failed = g_emu[i].error + L"\n\n";
+        }
+        return failed + std::wstring(T(L"Gets ", L"Récupère ")) + kEmuSources[i].name +
                T(L"'s newest release from its own page (", L" dans sa dernière version, depuis sa propre page (") + kEmuSources[i].page +
                T(L"). No git or build tools needed: the zip is checked, unpacked into Content\\runtimes, and the old version removed. "
                  L"Saves, settings, learnt settings and the shader cache stay; the first start after an update can take longer while "

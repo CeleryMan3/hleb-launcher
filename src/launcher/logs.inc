@@ -99,7 +99,7 @@
 
     struct GameEnd
     {
-        bool crashed = false;
+        bool crashed = false, memory = false, frozen = false;
         std::wstring code;    // 0xC0000005, or decimal
         std::string error;    // the emulator's own last error line
     };
@@ -115,8 +115,15 @@
             std::deque<std::string> tail;
             for (std::string line; std::getline(in, line);)
             {
+                // The emulator writes every thread's stack when the game has stopped drawing; a rate line after
+                // that: it went on.
+                if (line.rfind("larp: stacks of", 0) == 0)
+                    end.frozen = true;
                 if (const auto v = autoopt::ParseMeterLine(line))
+                {
                     lines.push_back(*v);
+                    end.frozen = false;
+                }
                 tail.push_back(std::move(line));
                 if (tail.size() > autoopt::kTailLines)
                     tail.pop_front();
@@ -127,9 +134,10 @@
                 const std::string line = autoopt::StripAnsi(raw);
                 for (const char* mark : { "Error: ", "panicked at", "device removed", "unhandled exception" })
                     if (line.find(mark) != std::string::npos)
-                        end.error = line.substr(0, 300);
+                        end.error = Narrow(Trim(Widen(line.substr(0, 300))));
             }
         }
+        end.memory = memory;
         const autoopt::Session s = autoopt::Summarize(lines, memory);
         wchar_t b[32];
         swprintf_s(b, code >= 0x80000000 ? L"0x%08X" : L"%u", code);
@@ -305,16 +313,27 @@
                 g_optLoaded = false;
                 if (Launch())
                     continue;
-                MessageBoxW(nullptr, g_status.empty() ? T(L"The game could not be started again.", L"Le jeu n'a pas pu être relancé.") : g_status.c_str(),
-                            kAppTitle, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
                 return;
             }
-            if (end.crashed)
-                MessageBoxW(nullptr,
-                            (std::wstring(T(L"The game stopped by itself (code ", L"Le jeu s'est arrêté tout seul (code ")) + end.code + L").\n\n" +
-                             (end.error.empty() ? L"" : Widen(end.error) + L"\n\n") +
-                             T(L"Its log is kept. For a bug report: Settings > Logs > Save a report.",
-                               L"Son journal est conservé. Pour un rapport de bug : Paramètres > Journaux > Enregistrer un rapport.")).c_str(),
-                            kAppTitle, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+            if (!end.crashed)
+                return;
+            using notices::CrashKind;
+            const CrashKind kind = end.memory ? CrashKind::Memory
+                                   : code == 0x887A0005 || code == 0x887A0006 || code == 0x887A0007 ? CrashKind::Card
+                                   : end.frozen ? CrashKind::Frozen : CrashKind::Other;
+            const int answer = Ask(notices::Crashed(kind, g_auto, end.code, Widen(end.error)));
+            if (answer == 0)
+            {
+                ReadPrefs();
+                g_optLoaded = false;
+                Launch();
+            }
+            else if (answer == 1)
+            {
+                if (const fs::path zip = SaveReport(); zip.empty())
+                    Ask(notices::ReportNotSaved());
+                else
+                    ShellExecuteW(nullptr, nullptr, L"explorer.exe", (L"/select,\"" + zip.wstring() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            }
         }
     }
