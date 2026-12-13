@@ -122,7 +122,8 @@
 
         // --- After the game ---
         enum class CrashKind { Other, Frozen, Card, Memory };
-        Notice Crashed(CrashKind kind, bool autoLearns, const std::wstring& code, const std::wstring& error)
+        enum class Copied { No, Yes, Failed };   // the box's own Copy logs button
+        Notice Crashed(CrashKind kind, bool autoLearns, const std::wstring& code, const std::wstring& error, Copied copied = Copied::No)
         {
             std::wstring body =
                 kind == CrashKind::Frozen ? T(L"It stopped responding, so it was closed.", L"Il ne répondait plus, il a donc été fermé.")
@@ -131,11 +132,13 @@
                     ? (autoLearns ? T(L"It ran out of memory. Hleb will use less the next time you play.", L"Il a manqué de mémoire. Hleb en utilisera moins la prochaine fois.")
                                   : T(L"It ran out of memory. Turn on Auto-optimize and Hleb will use less.", L"Il a manqué de mémoire. Activez l'optimisation auto et Hleb en utilisera moins."))
                     : T(L"It closed by itself.", L"Il s'est fermé tout seul.");
-            body += std::wstring(L" ") + T(L"You can play again now. If it keeps happening, save a report and add it to a bug report.",
-                                           L"Vous pouvez rejouer maintenant. Si cela se répète, enregistrez un rapport et joignez-le à un rapport de bug.");
+            body += std::wstring(L" ") + (copied == Copied::Yes ? T(L"Logs copied. Paste them in a chat or a message (Ctrl+V).", L"Journaux copiés. Collez-les dans une discussion ou un message (Ctrl+V).")
+                                          : copied == Copied::Failed ? T(L"The logs couldn't be copied. Try again, or save a report.", L"Les journaux n'ont pas pu être copiés. Réessayez, ou enregistrez un rapport.")
+                                          : T(L"You can play again now. If it keeps happening, copy the logs and paste them in a message to whoever helps you.",
+                                              L"Vous pouvez rejouer maintenant. Si cela se répète, copiez les journaux et collez-les dans un message à la personne qui vous aide."));
             return { T(L"The game crashed", L"Le jeu a planté"), body,
                      Fill(T(L"Code {}", L"Code {}"), code) + (error.empty() ? L"" : L"\n" + error),
-                     { T(L"Play again", L"Rejouer"), T(L"Save a report", L"Enregistrer un rapport"), CloseText() } };
+                     { T(L"Play again", L"Rejouer"), T(L"Copy logs", L"Copier les journaux"), T(L"Save a report", L"Enregistrer un rapport"), CloseText() } };
         }
 
         // --- Settings ---
@@ -211,6 +214,7 @@
                 { L"start-failed", StartFailed(L"vodka.exe", ERROR_ACCESS_DENIED) },
                 { L"crashed", Crashed(CrashKind::Frozen, true, L"0xC0000005", L"larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x2215c35 (write 0x0: nothing mapped there)") },
                 { L"crashed-memory", Crashed(CrashKind::Memory, true, L"3", L"") },
+                { L"crashed-copied", Crashed(CrashKind::Other, true, L"3", L"", Copied::Yes) },
                 { L"close-game", CloseGameFirst() },
                 { L"save-not-switched", SaveNotSwitched() },
                 { L"no-full-save", NoFullSave() },

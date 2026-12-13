@@ -49,10 +49,17 @@
         // Side by side, or one under the other when a language needs the room.
         std::vector<int> widths;
         int total = 0;
-        for (const std::wstring& b : n.buttons)
+        for (const bool tight : { false, true })   // four buttons fit in one row with less air in them
         {
-            widths.push_back(std::max(120, TextWidth(dc, g_font.bold, b) + 48));
-            total += widths.back() + 12;
+            widths.clear();
+            total = 0;
+            for (const std::wstring& b : n.buttons)
+            {
+                widths.push_back(std::max(tight ? 88 : 120, TextWidth(dc, g_font.bold, b) + (tight ? 28 : 48)));
+                total += widths.back() + 12;
+            }
+            if (total - 12 <= w)
+                break;
         }
         const bool row = total - 12 <= w;
         int bx = x;

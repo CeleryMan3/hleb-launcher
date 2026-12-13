@@ -2,6 +2,7 @@
     // Each start writes one log: the full one (Logs or Debug on), else only the frame-rate lines and errors.
     // When the game closes, one line goes into Content\logs\sessions.csv (emulator, minutes, FPS, exit code,
     // last error); a crashed session's log is kept aside. "Save a report" zips all of it for a bug report.
+    // "Copy logs" puts the newest of it on the clipboard, for a chat.
     bool Launch();   // launcher.cpp
 
     fs::path LogsDir() { return g_content / L"logs"; }
@@ -200,15 +201,9 @@
         return s;
     }
 
-    // Content\reports\hleb-report-<date>.zip: what a bug report needs. No saves, no game files; the Windows
-    // user name is taken out of the paths. Empty: it could not be written.
-    fs::path SaveReport()
+    // The text without the Windows user name in its paths.
+    std::string WithoutUser(std::string text)
     {
-        ProbeHardware();
-        std::error_code ec;
-        mz_zip_archive za{};
-        if (!mz_zip_writer_init_heap(&za, 0, 0))
-            return {};
         // The user's folder name, whichever way a log writes the path (any case, \, \\ or /, and /home under Wine).
         std::vector<std::string> users;
         for (const wchar_t* var : { L"USERPROFILE", L"USERNAME" })
@@ -220,31 +215,31 @@
                 c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
             return t;
         };
-        const auto add = [&](const std::string& name, std::string text) {
-            for (const std::string& user : users)
-                for (const char* head : { "\\users\\", "\\\\users\\\\", "/users/", "/home/", "\\home\\", "\\\\home\\\\" })
+        for (const std::string& user : users)
+            for (const char* head : { "\\users\\", "\\\\users\\\\", "/users/", "/home/", "\\home\\", "\\\\home\\\\" })
+            {
+                const std::string find = head + lower(user);
+                std::string low = lower(text);
+                for (std::size_t p = 0; (p = low.find(find, p)) != std::string::npos;)
                 {
-                    const std::string find = head + lower(user);
-                    std::string low = lower(text);
-                    for (std::size_t p = 0; (p = low.find(find, p)) != std::string::npos;)
+                    const std::size_t at = p + strlen(head), end = at + user.size();
+                    if (end < low.size() && (std::isalnum(static_cast<unsigned char>(low[end])) || low[end] == '_'))
                     {
-                        const std::size_t at = p + strlen(head), end = at + user.size();
-                        if (end < low.size() && (std::isalnum(static_cast<unsigned char>(low[end])) || low[end] == '_'))
-                        {
-                            p = end;   // a longer name
-                            continue;
-                        }
-                        text.replace(at, user.size(), "USER");
-                        low.replace(at, user.size(), "user");
-                        p = at + 4;
+                        p = end;   // a longer name
+                        continue;
                     }
+                    text.replace(at, user.size(), "USER");
+                    low.replace(at, user.size(), "user");
+                    p = at + 4;
                 }
-            mz_zip_writer_add_mem(&za, name.c_str(), text.data(), text.size(), 6);
-        };
-        const auto addFile = [&](const std::string& folder, const fs::path& p) {
-            if (fs::is_regular_file(p, ec))
-                add(folder + Narrow(p.filename().wstring()), TailOf(p, 4 << 20));
-        };
+            }
+        return text;
+    }
+
+    // This PC, the emulator and the last sessions: the top of a report.
+    std::wstring PcSummary()
+    {
+        ProbeHardware();
         std::wstring s = L"Hleb Launcher " + std::wstring(kVersion) + L"\r\n" + DateText(false) + L"\r\n\r\nGPU: " + Widen(g_hw.gpu) + L", " + std::to_wstring(g_hw.vramMB) +
                          L" MB, driver " + g_hwDriver + L"\r\nCPU: " + CpuName() + L"\r\nRAM: " + std::to_wstring(g_hw.ramMB) + L" MB\r\nScreen: " +
                          std::to_wstring(g_hw.screenW) + L"x" + std::to_wstring(g_hw.screenH) + L", " + std::to_wstring(g_hw.refreshHz) + L" Hz\r\nOS: " + WindowsVersion() +
@@ -252,7 +247,27 @@
         for (const std::wstring& r : Runtimes())
             s += r + L"  ";
         s += std::wstring(L"\r\nAuto-optimize: ") + (g_auto ? L"on" : L"off") + L"\r\nMode: " + (g_seriesS ? L"Series S" : L"Series X") + L"\r\n\r\nLast sessions:\r\n" + RecentSessions();
-        add("report.txt", Narrow(s));
+        return s;
+    }
+
+    // Content\reports\hleb-report-<date>.zip: what a bug report needs. No saves, no game files; the Windows
+    // user name is taken out of the paths. Empty: it could not be written.
+    fs::path SaveReport()
+    {
+        ProbeHardware();
+        std::error_code ec;
+        mz_zip_archive za{};
+        if (!mz_zip_writer_init_heap(&za, 0, 0))
+            return {};
+        const auto add = [&](const std::string& name, std::string text) {
+            text = WithoutUser(std::move(text));
+            mz_zip_writer_add_mem(&za, name.c_str(), text.data(), text.size(), 6);
+        };
+        const auto addFile = [&](const std::string& folder, const fs::path& p) {
+            if (fs::is_regular_file(p, ec))
+                add(folder + Narrow(p.filename().wstring()), TailOf(p, 4 << 20));
+        };
+        add("report.txt", Narrow(PcSummary()));
         for (const auto& e : fs::directory_iterator(LogsDir(), ec))
             addFile("logs/", e.path());
         const fs::path data = g_content / L"data" / kTitleId;
@@ -282,6 +297,110 @@
         }
         mz_zip_writer_end(&za);
         return out;
+    }
+
+    // The text without the colour codes the emulator writes.
+    std::string PlainLog(const std::string& in)
+    {
+        std::string out;
+        out.reserve(in.size());
+        for (std::size_t i = 0; i < in.size(); ++i)
+            if (in[i] == '\x1b' && i + 1 < in.size() && in[i + 1] == '[')
+                for (i += 2; i < in.size() && !(in[i] >= '@' && in[i] <= '~');)
+                    ++i;
+            else if (in[i] != '\0')
+                out += in[i];
+        return out;
+    }
+
+    // A long log's start (the card and the settings it ran with) and its end (what went wrong).
+    std::string StartAndEnd(const fs::path& p)
+    {
+        constexpr std::size_t kStart = 128 << 10, kEnd = 768 << 10;
+        std::error_code ec;
+        const std::uintmax_t size = fs::file_size(p, ec);
+        if (ec || size <= kStart + kEnd)
+            return TailOf(p, kStart + kEnd);
+        std::string start(kStart, '\0');
+        std::ifstream in(p, std::ios::binary);
+        in.read(start.data(), kStart);
+        start.resize(static_cast<std::size_t>(in.gcount()));
+        return start + "\r\n\r\n[... " + std::to_string((size - kStart - kEnd) >> 10) + " KB left out ...]\r\n\r\n" + TailOf(p, kEnd);
+    }
+
+    // Puts a file on the clipboard: pasted as an attachment in a chat or a folder, as its text in a text box.
+    bool FileToClipboard(const fs::path& file, const std::wstring& text)
+    {
+        // The clipboard wants an owner, and after a crash Hleb's own window is gone.
+        const HWND owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!owner)
+            return false;
+        bool open = false;
+        for (int i = 0; i < 20 && !(open = OpenClipboard(owner) != 0); ++i)
+            Sleep(25);   // another program has it open
+        bool done = false;
+        if (open)
+        {
+            const auto put = [](UINT format, const void* head, std::size_t headSize, const std::wstring& s, std::size_t zeros) {
+                const HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, headSize + (s.size() + zeros) * sizeof(wchar_t));
+                if (!mem)
+                    return false;
+                char* to = static_cast<char*>(GlobalLock(mem));
+                if (headSize)
+                    std::memcpy(to, head, headSize);
+                std::memcpy(to + headSize, s.data(), s.size() * sizeof(wchar_t));
+                GlobalUnlock(mem);
+                if (SetClipboardData(format, mem))
+                    return true;
+                GlobalFree(mem);
+                return false;
+            };
+            DROPFILES files{};
+            files.pFiles = sizeof(files);
+            files.fWide = TRUE;
+            EmptyClipboard();
+            done = put(CF_HDROP, &files, sizeof(files), file.wstring(), 2);
+            done = put(CF_UNICODETEXT, nullptr, 0, text, 1) || done;
+            CloseClipboard();
+        }
+        DestroyWindow(owner);
+        return done;
+    }
+
+    // Copy logs: this PC, the settings, Hleb's log and the newest game log in one text file
+    // (Content\reports\hleb-logs.txt, the same file each time), ready to paste.
+    bool CopyLogs()
+    {
+        std::error_code ec;
+        fs::path newest;
+        fs::file_time_type when{};
+        for (const auto& e : fs::directory_iterator(LogsDir(), ec))
+        {
+            std::error_code gone;
+            const fs::file_time_type t = e.last_write_time(gone);
+            if (!gone && _wcsicmp(e.path().extension().c_str(), L".log") == 0 && _wcsicmp(e.path().filename().c_str(), L"Hleb-Launcher.log") != 0 &&
+                (newest.empty() || t > when))
+            {
+                newest = e.path();
+                when = t;
+            }
+        }
+        std::string s = Narrow(PcSummary());
+        const auto add = [&](const fs::path& p, std::string text) {
+            if (!text.empty())
+                s += "\r\n\r\n===== " + Narrow(p.filename().wstring()) + " =====\r\n" + PlainLog(text);
+        };
+        for (const fs::path& p : { g_content / L"options.ini", AutoStateFileOf(ActiveRuntime()), LogsDir() / L"Hleb-Launcher.log", g_content / L"data" / kTitleId / L"crashes.log" })
+            add(p, TailOf(p, 32 << 10));
+        if (!newest.empty())
+            add(newest, StartAndEnd(newest));
+        s = WithoutUser(std::move(s));
+        const fs::path out = g_content / L"reports" / L"hleb-logs.txt";
+        fs::create_directories(out.parent_path(), ec);
+        std::ofstream o(out, std::ios::binary | std::ios::trunc);
+        o << s;
+        o.close();
+        return o && FileToClipboard(out, Widen(s));
     }
 
     void FollowGame(HANDLE game);   // launcher.cpp, after debug_overlay.inc
@@ -325,14 +444,18 @@
             const CrashKind kind = end.memory ? CrashKind::Memory
                                    : code == 0x887A0005 || code == 0x887A0006 || code == 0x887A0007 ? CrashKind::Card
                                    : end.frozen ? CrashKind::Frozen : CrashKind::Other;
-            const int answer = Ask(notices::Crashed(kind, g_auto, end.code, Widen(end.error)));
+            // Copying leaves the box open: the next step is still to be chosen.
+            int answer;
+            auto copied = notices::Copied::No;
+            while ((answer = Ask(notices::Crashed(kind, g_auto, end.code, Widen(end.error), copied))) == 1)
+                copied = CopyLogs() ? notices::Copied::Yes : notices::Copied::Failed;
             if (answer == 0)
             {
                 ReadPrefs();
                 g_optLoaded = false;
                 Launch();
             }
-            else if (answer == 1)
+            else if (answer == 2)
             {
                 if (const fs::path zip = SaveReport(); zip.empty())
                     Ask(notices::ReportNotSaved());

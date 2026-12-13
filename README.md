@@ -31,7 +31,7 @@ The first start prepares shaders and takes a while. After each session, Hleb adj
 - **Avoids known crashes.** It raises the NVIDIA driver's shader memory once, applies the emulators' published crash workarounds, and checks an emulator's files before starting it.
 - **Installs and updates emulators.** Settings → Emulator downloads each one's newest release from its own page, checks it and replaces the old version. No git or build tools. Your saves, settings, key bindings and shader cache stay.
 - **Keeps your saves apart.** Settings → Save game switches between your own progress and a 100% save. Switching never deletes either one. Your saves are backed up before a start, the last five kept.
-- **Helps when something breaks.** Each message says what happened in plain words and has a button that fixes it or takes you there. Settings → Logs lists your last sessions with their frame rate, and saves a report zip for a bug report: no saves, no game files, your user name removed.
+- **Helps when something breaks.** Each message says what happened in plain words and has a button that fixes it or takes you there. Settings → Logs lists your last sessions with their frame rate, copies the latest logs so you can paste them in a chat (**Copy logs**, also in the crash message), and saves a report zip for a bug report: no saves, no game files, your user name removed.
 - **Keyboard and mouse, or a controller.** Both work in the launcher and in the game. English, French, Russian, Italian, Spanish and German.
 
 ## Emulators

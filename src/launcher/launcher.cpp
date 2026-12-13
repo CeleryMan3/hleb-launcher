@@ -25,6 +25,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <winioctl.h>
 #include "../common/version.h"
 #include <wrl/client.h>
@@ -2242,7 +2243,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
     }
 
     // --- Settings list ---------------------------------------------------
-    enum class RowKind { Header, Auto, Runtime, SaveSlot, Mode, Rate, Controls, Display, Lang, Option, Fps, Logs, Music, Debug, GameFolder, GameSearch, SavesFolder, RuntimesFolder, EmuUpdate, LogReport, LogSessions, LogsFolder };
+    enum class RowKind { Header, Auto, Runtime, SaveSlot, Mode, Rate, Controls, Display, Lang, Option, Fps, Logs, Music, Debug, GameFolder, GameSearch, SavesFolder, RuntimesFolder, EmuUpdate, LogCopy, LogReport, LogSessions, LogsFolder };
     struct Row
     {
         RowKind kind;
@@ -2392,6 +2393,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         rows.push_back({ RowKind::SaveSlot });
         rows.push_back({ RowKind::SavesFolder });
         rows.push_back({ RowKind::Header, 0, L"logs" });
+        rows.push_back({ RowKind::LogCopy });
         rows.push_back({ RowKind::LogReport });
         rows.push_back({ RowKind::LogSessions });
         rows.push_back({ RowKind::LogsFolder });
@@ -2484,6 +2486,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         case RowKind::Fps: return T(L"Show FPS", L"Afficher les FPS");
         case RowKind::Music: return T(L"Music volume", L"Volume de la musique");
         case RowKind::Logs: return T(L"Full log", L"Journal complet");
+        case RowKind::LogCopy: return T(L"Copy logs", L"Copier les journaux");
         case RowKind::LogReport: return T(L"Save a report", L"Enregistrer un rapport");
         case RowKind::LogSessions: return T(L"Last sessions", L"Dernières parties");
         case RowKind::LogsFolder: return T(L"Open the logs folder", L"Ouvrir le dossier des journaux");
@@ -2576,6 +2579,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         case RowKind::Logs:
             return T(L"Everything the emulator writes, for troubleshooting. Off: only the frame rate and errors (a little faster).",
                      L"Tout ce que l'émulateur écrit, pour le dépannage. Désactivé : seulement les FPS et les erreurs (un peu plus rapide).");
+        case RowKind::LogCopy:
+            return T(L"Copies this PC's details, the settings and the latest game log, ready to paste (Ctrl+V) in a private message. Your user name is taken out. Nothing is sent by itself.",
+                     L"Copie les infos de ce PC, les réglages et le dernier journal du jeu, à coller (Ctrl+V) dans un message privé. Votre nom d'utilisateur est retiré. Rien n'est envoyé tout seul.");
         case RowKind::LogReport:
             return T(L"Puts everything a bug report needs into one zip in Content\\reports: this PC, the emulator and its version, settings, "
                      L"the last sessions (FPS, exit code), logs and crashes. No saves and no game files. It stays on this PC until you send it.",
@@ -3262,7 +3268,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
     // --- Actions ---------------------------------------------------------------------------
     // Settings > Advanced: Content\mods in the Explorer (made when missing).
     // Settings > Game and Save game: the rows that do something when chosen.
-    bool IsGameRow(RowKind k) { return k == RowKind::GameFolder || k == RowKind::GameSearch || k == RowKind::SavesFolder || k == RowKind::RuntimesFolder || k == RowKind::LogReport || k == RowKind::LogSessions || k == RowKind::LogsFolder; }
+    bool IsGameRow(RowKind k) { return k == RowKind::GameFolder || k == RowKind::GameSearch || k == RowKind::SavesFolder || k == RowKind::RuntimesFolder || k == RowKind::LogCopy || k == RowKind::LogReport || k == RowKind::LogSessions || k == RowKind::LogsFolder; }
     void GameRowAction(HWND hwnd, RowKind k)
     {
         if (k == RowKind::GameFolder)
@@ -3276,6 +3282,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         else if (k == RowKind::GameSearch)
             g_status = SearchGameAgain() ? T(L"Looking for the game on this PC...", L"Recherche du jeu sur ce PC...")
                                          : T(L"Already looking for the game, one moment...", L"Recherche du jeu déjà en cours, un instant...");
+        else if (k == RowKind::LogCopy)
+            g_status = CopyLogs() ? T(L"Logs copied. Paste them in a chat or a message (Ctrl+V).", L"Journaux copiés. Collez-les dans une discussion ou un message (Ctrl+V).")
+                                  : T(L"The logs couldn't be copied. Try again, or save a report.", L"Les journaux n'ont pas pu être copiés. Réessayez, ou enregistrez un rapport.");
         else if (k == RowKind::LogReport)
         {
             const fs::path zip = SaveReport();
@@ -3773,7 +3782,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     }
     // One instance: a second start brings the first one's window forward.
     // --snapshot and --auto-status only report: they run beside an open launcher.
-    const bool reportOnly = !snapshotDir.empty() || wcsstr(GetCommandLineW(), L"--auto-status") || wcsstr(GetCommandLineW(), L"--emu-update") || wcsstr(GetCommandLineW(), L"--save-report");
+    const bool reportOnly = !snapshotDir.empty() || wcsstr(GetCommandLineW(), L"--auto-status") || wcsstr(GetCommandLineW(), L"--emu-update") || wcsstr(GetCommandLineW(), L"--save-report") || wcsstr(GetCommandLineW(), L"--copy-logs");
     HANDLE mutex = reportOnly ? nullptr : CreateMutexW(nullptr, TRUE, kMutexName);
     if (!reportOnly && GetLastError() == ERROR_ALREADY_EXISTS)
     {
@@ -3798,6 +3807,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     // --save-report: Settings > Logs > Save a report, without the window.
     if (wcsstr(GetCommandLineW(), L"--save-report"))
         return SaveReport().empty() ? 1 : 0;
+    // --copy-logs: Settings > Logs > Copy logs, without the window.
+    if (wcsstr(GetCommandLineW(), L"--copy-logs"))
+        return CopyLogs() ? 0 : 1;
     // --emu-update <vodka|pascalvodka|larpcity|all>: Settings > Emulator's update rows without the window:
     // checks each, installs what is newer, writes Content\logs\emu-update.txt (exit code 0 when nothing failed).
     if (const wchar_t* t = wcsstr(GetCommandLineW(), L"--emu-update"))
