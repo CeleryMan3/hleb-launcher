@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 01:03:02 -0300
-Subject: [PATCH 43/63] vodka #1294: a piece's units are found by blocks, and
+Subject: [PATCH 43/62] vodka #1294: a piece's units are found by blocks, and
  the pieces' state is held above the frame's threads
 
 ---

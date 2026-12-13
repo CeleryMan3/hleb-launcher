@@ -1,6 +1,6 @@
 # Fixes for PascalVODKA 0.8.0
 
-62 fixes from LarpCity, Vodka, Gimzzy and one open PascalVODKA pull request that [PascalVODKA](https://github.com/CheatoOfficial/pascalvodka) 0.8.0 does not have, merged by hand where its code differs, and one testing aid (63).
+61 fixes from LarpCity, Vodka, Gimzzy and one open PascalVODKA pull request that [PascalVODKA](https://github.com/CheatoOfficial/pascalvodka) 0.8.0 does not have, merged by hand where its code differs, and one testing aid (62).
 
 **Hardly run in the game yet.** The build starts and prepares its shaders on an RTX 5070 Ti under Wine; nobody has played with it, and it has not been tried on a real GTX 10 card. They apply cleanly to the commit below, the result compiles for Windows, and its unit tests pass under Wine, except two in larp-gpu that fail the same way without these patches. Hleb does not use them: it still downloads PascalVODKA's own releases.
 
@@ -13,7 +13,9 @@ git checkout 501f43c4a21a677ea1c97deb7a05bd6b64a7df2c
 git am /path/to/patches/pascalvodka-0.8.0/*.patch
 ```
 
-The code belongs to the authors of the linked pull requests and is under GPL-3.0. Patches 29 to 35 are larger speed and Wine changes; 1 to 28 can be used without them. Patches 57 to 62 change the shader translator, so the first start prepares every shader again. Patch 46 (far shadows drawn less often) is off until chosen in F10 > Picture. Patch 40 changes three replacement shaders: the shader-replace folder of the build has to come along with the program.
+The code belongs to the authors of the linked pull requests and is under GPL-3.0. Patches 29 to 35 are larger speed and Wine changes; 1 to 28 can be used without them. Patches 57 to 61 change the shader translator, so the first start prepares every shader again. Patch 46 (far shadows drawn less often) is off until chosen in F10 > Picture. Patch 40 changes three replacement shaders: the shader-replace folder of the build has to come along with the program.
+
+Left out on purpose: [skuza-oss 1207](https://github.com/skuza-oss/vodka/pull/1207) (fast multiplies kept beside IsInf and IsZero checks). It was patch 0059 here for a short time. On this code its translation of `2889c21328c69e58` (CS_GenerateShadowMasks_SampleHairScreenSpace) crashes NVIDIA's shader compiler under Wine (RTX 5070 Ti) and takes the game down while it prepares shaders; not tried on Windows.
 
 | Patch | From | What it does |
 | --- | --- | --- |
@@ -75,8 +77,7 @@ The code belongs to the authors of the linked pull requests and is under GPL-3.0
 | 0056 | [skuza-oss 1213](https://github.com/skuza-oss/vodka/pull/1213) | paired minigame triggers engage at once |
 | 0057 | [skuza-oss 1344](https://github.com/skuza-oss/vodka/pull/1344) | faster PostFX name checks |
 | 0058 | [skuza-oss 1246](https://github.com/skuza-oss/vodka/pull/1246) | sun shadow mips read the texel the console rounds to |
-| 0059 | [skuza-oss 1207](https://github.com/skuza-oss/vodka/pull/1207) | IsInf and IsZero checks keep fast multiplies |
-| 0060 | [skuza-oss 1285](https://github.com/skuza-oss/vodka/pull/1285) | water reflections at Ultra global illumination |
-| 0061 | [skuza-oss 1225](https://github.com/skuza-oss/vodka/pull/1225) (in part) | blocky sun shadows on faces, stale sky tiles in fog (multiply-adds are split in the tiled shadow programs only) |
-| 0062 | [skuza-oss 1208](https://github.com/skuza-oss/vodka/pull/1208) (in part) | the remaining tiled shadow shaders run as paired lanes (the replacement of 191ecaed66eea3b1 stays in use) |
-| 0063 | Hleb | `LARP_PRETEND_GPU=pascal`: a larger card stands in for a GTX 1080 Ti (no inline ray queries, 11 GB), for testing |
+| 0059 | [skuza-oss 1285](https://github.com/skuza-oss/vodka/pull/1285) | water reflections at Ultra global illumination |
+| 0060 | [skuza-oss 1225](https://github.com/skuza-oss/vodka/pull/1225) (in part) | blocky sun shadows on faces, stale sky tiles in fog (multiply-adds are split in the tiled shadow programs only) |
+| 0061 | [skuza-oss 1208](https://github.com/skuza-oss/vodka/pull/1208) (in part) | the remaining tiled shadow shaders run as paired lanes (the replacement of 191ecaed66eea3b1 stays in use) |
+| 0062 | Hleb | `LARP_PRETEND_GPU=pascal`: a larger card stands in for a GTX 1080 Ti (no inline ray queries, 11 GB), for testing |

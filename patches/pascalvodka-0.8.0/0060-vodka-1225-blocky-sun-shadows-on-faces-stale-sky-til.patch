@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 11:03:05 +0200
-Subject: [PATCH 61/63] vodka #1225: blocky sun shadows on faces, stale sky
+Subject: [PATCH 60/62] vodka #1225: blocky sun shadows on faces, stale sky
  tiles in fog
 
 ---
@@ -19,7 +19,7 @@ Subject: [PATCH 61/63] vodka #1225: blocky sun shadows on faces, stale sky
  create mode 100644 crates/larp-shader/tests/fog_tile_bounds.rs
 
 diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
-index 709893c4..8536b4f1 100644
+index 4e5ae888..6da0bcbd 100644
 --- a/crates/larp-shader/src/emit/bitcode.rs
 +++ b/crates/larp-shader/src/emit/bitcode.rs
 @@ -146,6 +146,19 @@ pub(crate) enum Bin {
@@ -42,7 +42,7 @@ index 709893c4..8536b4f1 100644
  }
  
  /// `atomicrmw` operations.
-@@ -1437,9 +1450,9 @@ impl Module {
+@@ -1421,9 +1434,9 @@ impl Module {
                              && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                              && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                          {
@@ -168,10 +168,10 @@ index 00000000..e5eef46f
 +    0xBF88_0016, // s_cbranch_execz 0x7b4 (exit before the atomic and store)
 +]
 diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
-index 4482ee2f..83ebc661 100644
+index 9ae9bd6e..fee72291 100644
 --- a/crates/larp-shader/src/emit/lower.rs
 +++ b/crates/larp-shader/src/emit/lower.rs
-@@ -3520,6 +3520,12 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
+@@ -3452,6 +3452,12 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
          && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
  }
  
@@ -184,7 +184,7 @@ index 4482ee2f..83ebc661 100644
  impl<'a> Lower<'a> {
      fn new(
          x: &'a Parts<'a>,
-@@ -5931,6 +5937,15 @@ impl<'a> Lower<'a> {
+@@ -5863,6 +5869,15 @@ impl<'a> Lower<'a> {
          self.s.m.select(c, zeros, signed, r)
      }
  
@@ -200,7 +200,7 @@ index 4482ee2f..83ebc661 100644
      fn fmad(&mut self, a: V, b: V, c: V) -> V {
          self.s.op(
              self.cur,
-@@ -11659,9 +11674,8 @@ impl<'a> Lower<'a> {
+@@ -11558,9 +11573,8 @@ impl<'a> Lower<'a> {
                  float(self, r)
              }
              "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
@@ -211,7 +211,7 @@ index 4482ee2f..83ebc661 100644
                  float(self, r)
              }
              "v_div_scale_f32" => {
-@@ -11827,7 +11841,8 @@ impl<'a> Lower<'a> {
+@@ -11726,7 +11740,8 @@ impl<'a> Lower<'a> {
                      }
                  };
                  let r = match name {
@@ -221,7 +221,7 @@ index 4482ee2f..83ebc661 100644
                      // Keep `v_mac_f32` / `v_mac_legacy_f32` unfused (`fmul` + `fadd`),
                      // matching RDNA2 hardware semantics. Turning unfused MAC into DXIL
                      // `FMad` breaks 1-ULP `SV_Position` invariance between depth prepass
-@@ -11847,6 +11862,10 @@ impl<'a> Lower<'a> {
+@@ -11746,6 +11761,10 @@ impl<'a> Lower<'a> {
              "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                  let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                  let legacy = name == "v_mad_legacy_f32";
