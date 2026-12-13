@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 01:54:37 +0200
+Subject: [PATCH 06/35] vodka/1163: gpu/shader: hold freed buffer slots in
+ release builds and guard ResourceHeap t255 loads (larp-amd #209)
+
+
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index f976cce0..03a7e627 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -271,26 +271,25 @@ pub fn view_slot_freed(handle: u64) {
+     if let Some((heap, index)) = shader_slot(handle)
+         && let Some(Some(host)) = heap.host.get()
+     {
+-        host.buffer_slot_freed(index);
++        host.buffer_slot_freed(index, !crate::slotfree::active());
+     }
+ }
+ 
+ /// `crate::slotfree` is about to give the view slot at `handle` back to
+-/// the title's pool: a host slot that still holds a host resource is made
+-/// from its record, which names no view (null), and lets the resource go.
++/// the title's pool: a host slot that still holds a host resource, a made
++/// descriptor, or a buffer-slot registration is made from its record, which
++/// names no view (null), and lets the resource go.
+ /// The lists that could pick the slot by an index have run by then, which
+ /// is all the slot held the resource for, and no view is written in it
+ /// until the pool has it again. A slot that showed a texture of
+ /// `crate::texevents`' registry was made so just before
+ /// (`crate::texevents::slot_returning`); this is for every other: without
+ /// it a slot that showed a texture object held it until the pool handed the
+-/// slot out again. The title releases every render-size target at a change
+-/// of its settings and makes the new ones while the old slots still wait
+-/// here, so in other slots, and the old targets' memory stayed.
++/// slot out again, and a freed buffer slot kept its stride/view until reused.
+ pub(crate) fn view_slot_returning(handle: u64) {
+     if let Some((heap, index)) = shader_slot(handle)
+         && let Some(Some(host)) = heap.host.get()
+-        && host.keeps(index)
++        && (host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index))
+     {
+         mirror_now(handle);
+     }
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 193c1f12..8383f572 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1389,10 +1389,14 @@ impl HostHeap {
+     /// make_null clears the shift and retires the old resource via keep.
+     /// note_buffer also invalidates the stride and the cached buffer picks.
+     fn clear_stale(&self, made: &mut crate::renderopt::MadeSlot<'_>, index: u32) {
++        let prev_made = made.get();
++        let was_buffer = self.is_buffer_slot(index);
+         made.set(0);
+         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
+-        self.make_null(index);
++        // Clear t255[index] before replacing the descriptor so a shader
++        // checking the stride table cannot race a null write.
+         self.note_buffer(index, None);
++        self.make_null_was(index, prev_made, was_buffer);
+     }
+ 
+     /// Whether title slot `index` holds a host resource for what it shows.
+@@ -1400,6 +1404,28 @@ impl HostHeap {
+         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+     }
+ 
++    /// Whether host slot `index` currently has a non-null made view recorded.
++    pub(crate) fn is_made(&self, index: u32) -> bool {
++        if index >= self.count {
++            return false;
++        }
++        self.made_ready
++            .get(index as usize)
++            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) != 0)
++            || self.made.lock(index).get() != 0
++    }
++
++    /// Whether title slot `index` is currently registered as a buffer slot.
++    pub(crate) fn is_buffer_slot(&self, index: u32) -> bool {
++        if self.sampler {
++            return false;
++        }
++        if let Some(mirror) = &self.mirror {
++            return mirror.is_buffer(index);
++        }
++        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
++    }
++
+     /// Runs `f`, a write of a slot's record, under the lock every making
+     /// holds over its read of the record and its judgement
+     /// (`super::event_record`).
+@@ -1477,16 +1503,24 @@ impl HostHeap {
+     }
+ 
+     /// The title gave title slot `index` back to its view pool
+-    /// (`super::view_slot_freed`): if the slot is among those holding
+-    /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
+-    /// does a slot written, and whatever looks at it then finds no view
+-    /// there. Counted.
+-    pub(crate) fn buffer_slot_freed(&self, index: u32) {
++    /// (`super::view_slot_freed`): counted in `FREED_SLOTS`. When
++    /// `queue_change` is true (i.e. `slotfree` is not active) and the slot
++    /// holds a buffer view, the next [`HostHeap::buffer_changes`] gives it so
++    /// the pass over heap buffers clears it; when `queue_change` is false,
++    /// `slotfree` defers clearing until `view_slot_returning`.
++    pub(crate) fn buffer_slot_freed(&self, index: u32, queue_change: bool) {
+         use std::sync::atomic::Ordering::Relaxed;
+         FREED_SLOTS[0].fetch_add(1, Relaxed);
+-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
++        let in_buffers = if queue_change {
++            self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
++        } else {
++            self.is_buffer_slot(index)
++        };
++        if in_buffers {
+             FREED_SLOTS[1].fetch_add(1, Relaxed);
+-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
++            if queue_change {
++                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
++            }
+         }
+     }
+ 
+@@ -1510,7 +1544,11 @@ impl HostHeap {
+         }
+         let stride = view.and_then(view_stride);
+         let kind = view.map_or(0, view_kind);
+-        let stride_val = stride.unwrap_or(0) | kind;
++        let stride_val = match (stride, view) {
++            (Some(s), _) => s | kind,
++            (None, Some(View::Constant(..))) => larp_shader::emit::SLOT_STRIDE_CBV,
++            _ => 0,
++        };
+         if let Some((_, _, data)) = &self.strides
+             && index < larp_shader::emit::SLOT_STRIDES_COUNT
+         {
+@@ -1584,13 +1622,23 @@ impl HostHeap {
+         }
+     }
+ 
+-    /// Makes slot `index` read nothing: a null view, or a plain sampler.
+-    pub(crate) fn make_null(&self, index: u32) {
++    /// Makes slot `index` read nothing: a null view matching the kind `was`
++    /// previously held (or a null buffer view when `was_buffer` is set), or a
++    /// plain sampler.
++    fn make_null_was(&self, index: u32, was: u64, was_buffer: bool) {
+         if self.sampler {
+             if let Some(slot) = self.sampler_made.get(index as usize) {
+                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
+             }
+             self.null_sampler(index);
++        } else if was != 0 && was != REMADE_AWAY {
++            match view_at(was as u32, (was >> 32) as u32) {
++                Some(old) => null_for(&old, self.cpu(index)),
++                None if was_buffer => null_buffer_view(self.cpu(index)),
++                None => null_view(self.cpu(index)),
++            }
++        } else if was_buffer {
++            null_buffer_view(self.cpu(index));
+         } else {
+             null_view(self.cpu(index));
+         }
+@@ -1934,6 +1982,12 @@ impl HostHeap {
+         if (again || made.get() != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+             return view;
+         }
++        // Keep freed buffer and non-registry slots showing their valid host
++        // descriptor, kept resource, and stride entry while waiting in
++        // `slotfree` for in-flight GPU submissions to finish.
++        if view.is_none() && crate::slotfree::waits(handle) {
++            return None;
++        }
+         let Some(view) = view else {
+             // Not a view of ours (never written, or of a resource the
+             // title released): nothing to read.
+@@ -2013,13 +2067,17 @@ impl HostHeap {
+                 }
+                 self.clear_stale(&mut made, index);
+                 crate::texevents::not_shown(handle);
+-            } else if for_draw {
+-                // Left for later and stale since: out of the sets and the stride table.
+-                self.note_buffer(index, None);
+             } else {
+-                // (A slot made null meanwhile whose record names no view now:
+-                // a hold of it is over; the title's write ends it, not a bind.)
+-                crate::texevents::not_held(handle);
++                if for_draw || by == By::Drain {
++                    // Left for later and stale since (or returning from
++                    // `slotfree`): out of the sets and the stride table.
++                    self.note_buffer(index, None);
++                }
++                if !for_draw {
++                    // (A slot made null meanwhile whose record names no view now:
++                    // a hold of it is over; the title's write ends it, not a bind.)
++                    crate::texevents::not_held(handle);
++                }
+             }
+             return None;
+         };
+@@ -2072,7 +2130,14 @@ impl HostHeap {
+                     crate::texevents::not_shown(handle);
+                 }
+             }
+-            self.note_buffer(index, Some(&view));
++            // Clear t255[index] before overwriting a slot with a non-buffer
++            // descriptor; for buffer and constant views, defer publishing a
++            // non-zero stride/sentinel until after the descriptor and shift
++            // are written below.
++            let publishes_stride = view_stride(&view).is_some() || matches!(view, View::Constant(..));
++            if !publishes_stride {
++                self.note_buffer(index, Some(&view));
++            }
+             // A view of a texture object that has no host copy yet waits
+             // for it, as buffer views wait for a draw: the slot is made
+             // when the texture gets its copy (`super::make_waiting`), or
+@@ -2183,6 +2248,13 @@ impl HostHeap {
+             #[cfg(feature = "diagnostics")]
+             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+             let displaced = self.replace_kept(index, kept.flatten().or(stand_in));
++            if publishes_stride {
++                // Best-effort CPU/compiler ordering so the descriptor and shift
++                // writes are emitted ahead of the non-zero t255 entry (does not
++                // by itself strictly order write-combined visibility to the GPU).
++                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::Release);
++                self.note_buffer(index, Some(&view));
++            }
+             let published_key = made.get();
+             if published_key != 0 && published_key != REMADE_AWAY {
+                 self.made_ready[index as usize].store(published_key, std::sync::atomic::Ordering::Release);
+diff --git a/crates/larp-gpu/src/slotfree.rs b/crates/larp-gpu/src/slotfree.rs
+index c9251c82..9349ffa9 100644
+--- a/crates/larp-gpu/src/slotfree.rs
++++ b/crates/larp-gpu/src/slotfree.rs
+@@ -54,7 +54,7 @@
+ //! compare-and-exchange loop on the pool's globals and may run on any
+ //! thread.
+ 
+-use std::collections::VecDeque;
++use std::collections::{HashSet, VecDeque};
+ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+ 
+@@ -155,15 +155,25 @@ const COUNTS: usize = 6;
+ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+ static MOST: AtomicU64 = AtomicU64::new(0);
+ static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
+-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
+-/// [`nulled`].
+-#[cfg(feature = "diagnostics")]
+-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
++/// The slots in [`QUEUE`], by their record's address, so host descriptor
++/// mirroring keeps showing a freed slot's view (including buffer views) until
++/// [`send`] finishes waiting for in-flight GPU submissions.
++static WAITING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
++/// Fast-path count of entries in [`WAITING`] to avoid locking when empty.
++static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
++
++/// Whether the `desc_view_pool_free` detour is installed and holding freed
++/// view slots back until in-flight GPU work finishes.
++pub(crate) fn active() -> bool {
++    PUSH.load(Relaxed) != 0
++}
+ 
+-/// Diagnostics: whether the slot at `slot` (its record's address) waits
+-/// here for its push.
+-#[cfg(feature = "diagnostics")]
++/// Whether the slot at `slot` (its record's address) waits here for its push
++/// back to the title's pool.
+ pub(crate) fn waits(slot: u64) -> bool {
++    if WAITING_COUNT.load(Acquire) == 0 {
++        return false;
++    }
+     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+ }
+ 
+@@ -177,6 +187,17 @@ pub fn placed(push: usize) {
+ /// slot goes back to the title's pool when no list in flight can name it
+ /// (module comment). The slots that can go back now do.
+ pub fn defer(slot: u64) {
++    // Register in WAITING before clearing the record's tag word so a concurrent
++    // HostHeap::make_from that sees tag == 0 always observes waits(slot) == true
++    // and preserves the live host descriptor until in-flight GPU work finishes.
++    if WAITING
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .get_or_insert_with(Default::default)
++        .insert(slot)
++    {
++        WAITING_COUNT.fetch_add(1, Release);
++    }
+     // A write of the record, counted as the layer's writes are
+     // (`crate::descriptor::writing`).
+     {
+@@ -187,8 +208,6 @@ pub fn defer(slot: u64) {
+         unsafe { (slot as *mut u32).write_unaligned(0) };
+     }
+     FRAME[DEFERRED].fetch_add(1, Relaxed);
+-    #[cfg(feature = "diagnostics")]
+-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
+     let push = PUSH.load(Relaxed);
+     let (ready, early, waited_frames) = {
+         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+@@ -252,10 +271,15 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
+         return;
+     }
+     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
+-    #[cfg(feature = "diagnostics")]
+     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        let mut removed = 0usize;
+         for &slot in &ready {
+-            w.remove(&slot);
++            if w.remove(&slot) {
++                removed += 1;
++            }
++        }
++        if removed > 0 {
++            WAITING_COUNT.fetch_sub(removed, Release);
+         }
+     }
+     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 3aad7382..adf1ca6a 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -9377,16 +9377,22 @@ impl<'a> Lower<'a> {
+         // BatchCullPreSkinnedMeshlets, BatchCullBatchCSMeshlets) reads its
+         // batch records, mesh headers and instance transforms this way, so
+         // it passed no meshlet and every indirect mesh draw ran empty.
+-        // The host's table of strides by heap slot tells a buffer view
+-        // (not 0) from anything else, which is still read as a constant
+-        // buffer; only the load that fits the slot runs.
++        // The host's table of strides by heap slot distinguishes a buffer view
++        // (1..SLOT_STRIDE_CBV), a genuine constant buffer view
++        // (`SLOT_STRIDE_CBV`), and any non-buffer / null / texture slot (0).
++        // Non-buffer / null slots must not fall back to `cbufferLoadLegacy`:
++        // reading a Texture2D or null texture descriptor (`SQ_IMG_RSRC`) as a
++        // CBV (`SQ_BUF_RSRC`) faults on AMD RDNA hardware.
+         let picked = match kind {
+             None => self.slot_stride(src)?,
+             Some(_) => None,
+         };
+         if let Some(stride) = picked {
+             let zero = self.s.m.i32(0);
+-            let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
++            let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
++            let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
++            let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
++            let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
+             let at = self.begin_guarded(Some(is_buffer));
+             let h = self.handle(site, src, false, (11, 0))?;
+             // The bytes the host's raw view begins early by (`view_shift`).
+@@ -9415,8 +9421,8 @@ impl<'a> Lower<'a> {
+                 raw.push((x, zero));
+             }
+             let raw = self.end_guarded(at, &raw);
+-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
+-            let at = self.begin_guarded(Some(other));
++            let is_cbv = self.s.m.cmp(self.cur, pred::EQ, stride, cbv);
++            let at = self.begin_guarded(Some(is_cbv));
+             let h = self.handle(site, src, false, (13, 0x1_0000))?;
+             let mut both = Vec::new();
+             for (k, &r) in raw.iter().enumerate() {
+@@ -15076,7 +15082,6 @@ impl<'a> Lower<'a> {
+                 None => off,
+                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
+             };
+-            let h = self.handle(site, src, false, (11 | u, 0))?;
+             let k3 = self.s.m.i32(3);
+             let within = self.s.m.bin(c, Bin::And, byte, k3);
+             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+@@ -15088,40 +15093,67 @@ impl<'a> Lower<'a> {
+             let k8 = self.s.m.i32(8);
+             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
+             if !store {
++                // Guard read-only ResourceHeap raw loads on `t255`: non-buffer /
++                // null / Texture2D slots (`0`) return 0 without reading the
++                // descriptor; heap-indexed CBVs (`SLOT_STRIDE_CBV`) also return
++                // 0 here since `heap_buffers` does not materialize CBV slots
++                // (so the host slot holds a null CBV anyway).
++                let load_guard = if !uav
++                    && !typed
++                    && used.is_none()
++                    && let Some(stride) = heap_stride
++                {
++                    let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
++                    let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
++                    let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
++                    let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
++                    Some(match guard {
++                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
++                        None => is_buffer,
++                    })
++                } else {
++                    None
++                };
++                let at = self.begin_guarded(load_guard);
++                let h = self.handle(site, src, false, (11 | u, 0))?;
+                 let mask = self.s.m.i8(1);
+                 let align = self.s.m.i32(4);
+                 let dword = |l: &mut Self, at: V| {
++                    let b = l.cur;
+                     let r = l.s.op(
+-                        c,
++                        b,
+                         "rawBufferLoad.f32",
+                         Attr::ReadOnly,
+                         l.s.t.res_ret,
+                         139,
+                         &[h, at, iu, mask, align],
+                     );
+-                    let f = l.s.m.extract(c, r, 0);
++                    let f = l.s.m.extract(b, r, 0);
+                     l.as_int(f)
+                 };
++                let b = self.cur;
+                 let low = dword(self, aligned);
+-                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
++                let mut x = self.s.m.bin(b, Bin::LShr, low, shift);
+                 if bits == 16 {
+                     let high = dword(self, next);
+-                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
+-                    let high = self.s.m.select(c, straddles, high, zero);
+-                    x = self.s.m.bin(c, Bin::Or, x, high);
++                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
++                    let high = self.s.m.select(b, straddles, high, zero);
++                    x = self.s.m.bin(b, Bin::Or, x, high);
+                 }
+-                x = self.s.m.bin(c, Bin::And, x, ones);
++                x = self.s.m.bin(b, Bin::And, x, ones);
+                 if signed {
+                     let up = self.s.m.i32(32 - bits);
+-                    x = self.s.m.bin(c, Bin::Shl, x, up);
+-                    x = self.s.m.bin(c, Bin::AShr, x, up);
++                    x = self.s.m.bin(b, Bin::Shl, x, up);
++                    x = self.s.m.bin(b, Bin::AShr, x, up);
+                 }
++                let x = self.end_guarded(at, &[(x, zero)])[0];
+                 let Some(Operand::Vector { reg, .. }) = *data else {
+                     return Err("a buffer result");
+                 };
+                 self.write(inst, Reg::V(reg), x, guard);
+                 return Ok(());
+             }
++            let h = self.handle(site, src, false, (11 | u, 0))?;
+             let d = data.as_ref().ok_or("buffer store data")?;
+             let v = self.vgprs(inst, d, 1)?[0];
+             let v = self.s.m.bin(c, Bin::And, v, ones);
+@@ -15314,6 +15346,56 @@ impl<'a> Lower<'a> {
+             }
+             return Ok(());
+         }
++        // Guard read-only ResourceHeap rawBufferLoad on `t255`: non-buffer /
++        // null / Texture2D slots (`0`) return 0 without executing a buffer
++        // load. Heap-indexed CBVs (`SLOT_STRIDE_CBV`) also return 0 here
++        // instead of emitting a separate CBV branch because `heap_buffers`
++        // does not materialize CBV slots (the host slot holds a null CBV).
++        if !typed
++            && !uav
++            && used.is_none()
++            && index.is_none()
++            && !d16
++            && !halves
++            && let Some(stride) = heap_stride
++        {
++            let Some(Operand::Vector { reg, .. }) = *data else {
++                return Err("a buffer result");
++            };
++            let zero = self.s.m.i32(0);
++            let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
++            let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
++            let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
++            let is_buffer = self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv);
++            let load_guard = match guard {
++                Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
++                None => is_buffer,
++            };
++            let at = self.begin_guarded(Some(load_guard));
++            let h = self.handle(site, src, false, (11 | u, 0))?;
++            let mask = self.s.m.i8((1u8 << count) - 1);
++            let align = self.s.m.i32(4);
++            let b = self.cur;
++            let r = self.s.op(
++                b,
++                "rawBufferLoad.f32",
++                Attr::ReadOnly,
++                self.s.t.res_ret,
++                139,
++                &[h, off, iu, mask, align],
++            );
++            let mut vals = Vec::new();
++            for k in 0..count {
++                let x = self.s.m.extract(b, r, k);
++                let x = self.as_int(x);
++                vals.push((x, zero));
++            }
++            let vals = self.end_guarded(at, &vals);
++            for (k, x) in vals.into_iter().enumerate() {
++                self.write(inst, Reg::V(reg + k as u8), x, guard);
++            }
++            return Ok(());
++        }
+         let r = if typed {
+             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+                 return Err("a typed buffer load at an offset");
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index f32b659d..9c663bd3 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -134,7 +134,7 @@ pub use lower::{host_is_rdna2, set_host_rdna2};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
++    SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+ };
+ pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index fa67770b..e3c681cd 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -35,6 +35,12 @@ pub const SLOT_STRIDES: u8 = 255;
+ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+ /// Low bits of each [`SLOT_STRIDES`] dword holding the element stride.
+ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
++/// Sentinel written into [`SLOT_STRIDES`] (`t255`) for a constant buffer view
++/// (`View::Constant`), distinguishing a genuine CBV from a non-buffer / null /
++/// texture slot (`0`) in shaders that index `ResourceHeap`. Fits inside
++/// [`VIEW_STRIDE_BITS`] so [`VIEW_INTEGER`] / [`VIEW_SIGNED`] stay clear and
++/// `slot_stride()` preserves it verbatim (real buffer strides are at most 2048).
++pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
+ /// High bit of a [`SLOT_STRIDES`] dword: typed integer buffer view (`UINT`/`SINT`).
+ pub const VIEW_INTEGER: u32 = 1 << 31;
+ /// With [`VIEW_INTEGER`]: a signed (`SINT`) integer buffer format.

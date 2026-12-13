@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 02:11:45 +0200
+Subject: [PATCH 29/35] larp 3700: a texture heap with no room says so without
+ walking its free pieces
+
+
+diff --git a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+index 8b8a20ba..6c7986c0 100644
+--- a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
++++ b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+@@ -4880,8 +4880,10 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
+     else
+         sizeForNextList += smallSizeStep;
+ 
+-    UINT32 nextListIndex = 0;
+-    UINT32 prevListIndex = 0;
++    // larp: m_ListsCount, not 0 as released (VulkanMemoryAllocator's fix 59734bb for the same function):
++    // from 0, a request no free block can hold walked every free block of the heap to say so.
++    UINT32 nextListIndex = m_ListsCount;
++    UINT32 prevListIndex = m_ListsCount;
+     Block* nextListBlock = NULL;
+     Block* prevListBlock = NULL;
+ 

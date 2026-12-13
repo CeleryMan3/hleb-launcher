@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 02:06:26 +0200
+Subject: [PATCH 27/35] larp 0d8cd4ec (#3438, ported): a kept view the title
+ asks for again gets a second chance
+
+
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index 03a7e627..edbf93b8 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -543,6 +543,9 @@ struct Views {
+     shapes: usize,
+     /// Table entries that have no resource to release them, oldest first.
+     ownerless: std::collections::VecDeque<(u32, u32)>,
++    /// One bit an entry: an entry of [`Views::ownerless`] asked for again
++    /// since it was queued or last passed over (larp #3438).
++    asked_again: Vec<u64>,
+ }
+ 
+ /// Bound constant and placed views that do not fit in a compact record.
+@@ -557,6 +560,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+     free: Vec::new(),
+     shapes: 0,
+     ownerless: std::collections::VecDeque::new(),
++    asked_again: Vec::new(),
+ });
+ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+ 
+@@ -896,8 +900,18 @@ impl Views {
+     }
+ 
+     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
++        let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
+         let i = match self.index.get(&view) {
+-            Some(&i) => i,
++            Some(&i) => {
++                if ownerless {
++                    let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
++                    if self.asked_again.len() <= word {
++                        self.asked_again.resize(word + 1, 0);
++                    }
++                    self.asked_again[word] |= bit;
++                }
++                i
++            }
+             None => {
+                 let i = match self.free.pop() {
+                     Some(i) => {
+@@ -912,15 +926,28 @@ impl Views {
+                 for r in view.resources().into_iter().filter(|&r| r != 0) {
+                     self.by_resource.entry(r).or_default().push(i);
+                 }
+-                let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
+                 self.index.insert(view, i);
+                 if ownerless {
+-                    self.ownerless.push_back((i, self.list[i as usize].1));
+-                    if self.ownerless.len() > cap
++                    if let Some(word) = self.asked_again.get_mut(i as usize / 64) {
++                        *word &= !(1u64 << (i % 64));
++                    }
++                    // Past the cap the oldest goes, unless the title asked for
++                    // it again since: that one is queued again, once for each
++                    // time, as on a drive back into an area (larp #3438). Room
++                    // is made before the new one is queued, so it never goes.
++                    while self.ownerless.len() >= cap.max(1)
+                         && let Some((old, generation)) = self.ownerless.pop_front()
+                     {
+-                        self.free_ownerless(old, generation);
++                        let (word, bit) = (old as usize / 64, 1u64 << (old % 64));
++                        let current = self.list[old as usize].1 == generation;
++                        if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
++                            self.asked_again[word] &= !bit;
++                            self.ownerless.push_back((old, generation));
++                        } else {
++                            self.free_ownerless(old, generation);
++                        }
+                     }
++                    self.ownerless.push_back((i, self.list[i as usize].1));
+                 }
+                 i
+             }
+@@ -2154,6 +2181,7 @@ mod placed_view_tests {
+             free: Default::default(),
+             shapes: 0,
+             ownerless: Default::default(),
++            asked_again: Default::default(),
+         }
+     }
+ 

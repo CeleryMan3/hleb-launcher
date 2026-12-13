@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 02:03:39 +0200
+Subject: [PATCH 23/35] larp/2839: the heap pass no longer names its own slots
+ for the next pass
+
+
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 1644158e..457e4c92 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1571,11 +1571,14 @@ impl HostHeap {
+         if let Some(mirror) = &self.mirror {
+             mirror.set_buffer(index, stride.is_some());
+         }
++        // A slot the heap pass itself makes on this thread is one it is
++        // looking at now: it resolves the view it was given, so naming the
++        // slot for the next pass would only make that pass look at every
++        // slot of a whole walk a second time (measured: 70,149 of 72,800
++        // found the same, 60-180 ms of a frame). A title write on another
++        // thread names its slot as before.
+         if was {
+-            self.changed
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .insert(index);
++            name_for_next_pass(&self.changed, index);
+         }
+     }
+ 
+@@ -4492,3 +4495,79 @@ mod tests {
+         assert_eq!(s.take(1), None);
+     }
+ }
++
++thread_local! {
++    /// Whether this thread is inside the heap pass's walk of slots
++    /// (`crate::draw`), see [`HostHeap::note_buffer`].
++    static IN_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Whether this thread is inside the heap pass's walk of slots.
++fn in_heap_pass() -> bool {
++    IN_HEAP_PASS.with(std::cell::Cell::get)
++}
++
++/// Names title slot `index` for the next heap pass
++/// ([`HostHeap::buffer_changes`]), unless this thread is the heap pass
++/// itself looking at the slot ([`HostHeap::note_buffer`] says why).
++fn name_for_next_pass(changed: &Mutex<std::collections::HashSet<u32>>, index: u32) {
++    if in_heap_pass() {
++        return;
++    }
++    changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
++}
++
++/// Marks this thread as walking the heap pass's slots until dropped.
++pub(crate) struct HeapPassWalk;
++
++impl HeapPassWalk {
++    pub(crate) fn enter() -> Self {
++        IN_HEAP_PASS.with(|c| c.set(true));
++        Self
++    }
++}
++
++impl Drop for HeapPassWalk {
++    fn drop(&mut self) {
++        IN_HEAP_PASS.with(|c| c.set(false));
++    }
++}
++
++#[cfg(test)]
++mod heap_pass_tests {
++    use super::{HeapPassWalk, in_heap_pass, name_for_next_pass};
++    use std::sync::Mutex;
++
++    #[test]
++    fn the_heap_pass_walk_marks_its_own_thread_until_it_is_dropped() {
++        assert!(!in_heap_pass());
++        {
++            let _walk = HeapPassWalk::enter();
++            assert!(in_heap_pass());
++            // A title thread writing a slot meanwhile is not in the pass:
++            // its slot is still named for the next one.
++            let other = std::thread::spawn(in_heap_pass).join().unwrap();
++            assert!(!other);
++        }
++        assert!(!in_heap_pass());
++    }
++
++    #[test]
++    fn a_title_write_during_the_heap_pass_is_still_named_for_the_next_one() {
++        let changed = Mutex::default();
++        {
++            let _walk = HeapPassWalk::enter();
++            // The pass's own write of the slot it is looking at: not named.
++            name_for_next_pass(&changed, 7);
++            // A title thread writes another slot while the pass runs: named.
++            std::thread::scope(|s| {
++                s.spawn(|| name_for_next_pass(&changed, 9));
++            });
++        }
++        // After the pass, this thread's writes are named again.
++        name_for_next_pass(&changed, 11);
++        let mut named: Vec<u32> = changed.into_inner().unwrap().into_iter().collect();
++        named.sort_unstable();
++        assert_eq!(named, [9, 11]);
++    }
++}
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index d21480f6..1b5d520d 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4919,7 +4919,10 @@ impl State {
+             let swept = (n >= named)
+                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+             let handle = heap.handle(index);
+-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
++            let view = {
++                let _walk = crate::descriptor::host::HeapPassWalk::enter();
++                handle.and_then(|handle| host.mirror(index, handle, true))
++            };
+             let now = match (&view, handle) {
+                 (Some(view), Some(handle)) => {
+                     // Every 64 views while the device lives (a cheap query).

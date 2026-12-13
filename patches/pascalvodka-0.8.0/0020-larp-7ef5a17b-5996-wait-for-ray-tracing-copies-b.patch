@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 01:57:46 +0200
+Subject: [PATCH 20/35] larp 7ef5a17b (#5996): wait for ray-tracing copies by
+ name under Wine
+
+
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 879a1a7e..2a798c0d 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -103,6 +103,8 @@ pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
+ pub(crate) const SYNC_COPY: u32 = 0x200;
+ pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+ pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
++const SYNC_BUILD_RTAS: u32 = 0x80_0000;
++const SYNC_COPY_RTAS: u32 = 0x100_0000;
+ // D3D12_BARRIER_ACCESS bits.
+ pub(crate) const ACCESS_COMMON: u32 = 0;
+ pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+@@ -111,6 +113,8 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+ pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
+ pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
+ pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
++const ACCESS_RTAS_READ: u32 = 0x4000;
++const ACCESS_RTAS_WRITE: u32 = 0x8000;
+ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+ // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
+ // to the display.
+@@ -1219,6 +1223,11 @@ pub(crate) enum Wait {
+     CopyBetween,
+     /// After a copy on the card.
+     CopyAfter,
++    /// Before a copy of a ray-tracing structure (`crate::rt` `copied`, a
++    /// compaction or a clone).
++    StructureCopyBefore,
++    /// After a copy of a ray-tracing structure.
++    StructureCopyAfter,
+     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
+     #[cfg(feature = "diagnostics")]
+     Dump,
+@@ -1233,6 +1242,14 @@ impl Wait {
+     /// - Between the two copies through a list buffer: the first copy's
+     ///   read of a range the second writes.
+     /// - After a copy: its reads and writes before; anything after.
++    /// - Before a structure copy: the builds and copies of structures that
++    ///   wrote its source before; the copy's read after.
++    /// - After a structure copy: its write, and earlier builds, before;
++    ///   anything after.
++    ///
++    /// The two structure waits name the copy's own sync. vkd3d-proton turns
++    /// that into Vulkan's acceleration-structure copy stage, which a UAV
++    /// barrier on the structure does not reach (see `crate::rt` `copied`).
+     /// - Before the dump's copies: anything before; the copies after.
+     ///
+     /// A global barrier whose access before is any (COMMON) has any after:
+@@ -1247,6 +1264,14 @@ impl Wait {
+             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
+             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
++            Wait::StructureCopyBefore => Global {
++                sync: [SYNC_BUILD_RTAS | SYNC_COPY_RTAS, SYNC_COPY_RTAS],
++                access: [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ],
++            },
++            Wait::StructureCopyAfter => Global {
++                sync: [SYNC_COPY_RTAS | SYNC_BUILD_RTAS, SYNC_ALL],
++                access: [ACCESS_RTAS_WRITE, ACCESS_COMMON],
++            },
+             #[cfg(feature = "diagnostics")]
+             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+         }
+@@ -1259,6 +1284,8 @@ impl Wait {
+             Wait::CopyBefore => "before a copy on the card",
+             Wait::CopyBetween => "between the copies through a list buffer",
+             Wait::CopyAfter => "after a copy on the card",
++            Wait::StructureCopyBefore => "before a copy of a ray-tracing structure",
++            Wait::StructureCopyAfter => "after a copy of a ray-tracing structure",
+             Wait::Dump => "before the dump's copies of the draw above",
+         }
+     }
+@@ -1270,6 +1297,8 @@ impl Wait {
+             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
+             Wait::CopyAfter => stats::SITE_COPY_AFTER,
++            Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
++            Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
+             Wait::Dump => stats::SITE_DUMP,
+         }
+     }
+@@ -1949,7 +1978,9 @@ pub(crate) mod stats {
+     pub(crate) const TWINS_IN: usize = 31;
+     pub(crate) const TWINS_OUT: usize = 32;
+     pub(crate) const TWINS_NOT: usize = 33;
+-    const COUNTERS: usize = 34;
++    pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
++    pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
++    const COUNTERS: usize = 36;
+ 
+     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+     /// All entries by their four values, and buffer entries by object.
+@@ -2127,14 +2158,16 @@ pub(crate) mod stats {
+         );
+         tracing::debug!(
+             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
+-             {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
+-             clamp; {:.1} of these between \
++             {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
++             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp; {:.1} of these between \
+              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
+              syncs seen: {:.1} 0x420, {:.1} 0x418",
+             c[SITE_TITLE],
+             c[SITE_COPY_BEFORE],
+             c[SITE_COPY_BETWEEN],
+             c[SITE_COPY_AFTER],
++            c[SITE_STRUCTURE_COPY_BEFORE],
++            c[SITE_STRUCTURE_COPY_AFTER],
+             c[SITE_DUMP],
+             c[SITE_SYNC],
+             c[SITE_CLAMP_AFTER],
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index e2b0dc9b..d4a9a1b4 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -2693,6 +2693,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+             copy_positions.then_some(&ready.copies._pool),
+         );
+         let pre_barriers = pre_targets.map(pool_uav_barrier);
++        structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
+         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+         // live while the list holds them.
+         l.note_rt_write();
+@@ -2725,6 +2726,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+                 l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
+             }
+         }
++        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
+         l.keep(&from_resource);
+         l.keep(&resource);
+         keep_span(l, &from_span);
+@@ -4516,6 +4518,19 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
+     }
+ }
+ 
++/// Records the wait `wait` on one side of a structure copy, under Wine only.
++/// vkd3d-proton turns the UAV barriers around the copy into a barrier on the
++/// build and trace stages. The Vulkan spec allows that, but on NVIDIA's
++/// driver it did not hold the copy back: loads that compact many structures
++/// faulted the card (an MMU fault at an address never mapped) until a barrier
++/// named the copy stage. On Windows the UAV barriers are enough, and nothing
++/// is recorded.
++fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
++    if crate::host::on_wine() {
++        crate::barriers::wait(l, wait);
++    }
++}
++
+ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+     D3D12_RESOURCE_BARRIER {
+         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
