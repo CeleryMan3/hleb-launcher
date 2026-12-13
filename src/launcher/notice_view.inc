@@ -139,7 +139,7 @@
     // What both windows do with their input while a notice is open. False: not a message for it.
     bool NoticeMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
-        const POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+        const POINT pt = ToUnits({ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) });
         switch (msg)
         {
         case WM_SETCURSOR:
@@ -147,6 +147,7 @@
             POINT at;
             GetCursorPos(&at);
             ScreenToClient(hwnd, &at);
+            at = ToUnits(at);
             if (LOWORD(lp) != HTCLIENT)
                 return false;
             SetCursor(LoadCursorW(nullptr, NoticeButtonAt(at) >= 0 ? IDC_HAND : IDC_ARROW));
@@ -198,6 +199,8 @@
         return true;
     }
 
+    void FitNotice(HWND hwnd, const Notice& n, UINT dpi, const POINT* at = nullptr);
+
     // The window of its own.
     LRESULT CALLBACK NoticeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
@@ -214,6 +217,14 @@
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
             return 0;
+        case WM_DPICHANGED:
+            if (NoticeOpen())
+            {
+                const auto* to = reinterpret_cast<const RECT*>(lp);
+                const POINT at{ to->left, to->top };
+                FitNotice(hwnd, *g_notice.n, HIWORD(wp), &at);
+            }
+            return 0;
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT:
@@ -228,8 +239,11 @@
             HBRUSH brush = CreateSolidBrush(kSurface);
             FillRect(dc, &c, brush);
             DeleteObject(brush);
+            ScaleDc(dc, g_scale);
             if (NoticeOpen())
                 DrawNotice(dc, LayoutNotice(dc, *g_notice.n), 0, 0);
+            if (g_scale != 1)
+                ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
             BitBlt(target, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
             SelectObject(dc, old);
             DeleteObject(bmp);
@@ -239,6 +253,19 @@
         }
         default:
             return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    // The notice's height depends on the scale a little (where its lines break), and the scale on the room it needs.
+    void FitNotice(HWND hwnd, const Notice& n, UINT dpi, const POINT* at)
+    {
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            HDC dc = CreateCompatibleDC(nullptr);
+            ScaleDc(dc, g_scale);
+            const int height = LayoutNotice(dc, n).height;
+            DeleteDC(dc);
+            FitWindow(hwnd, kNoticeW, height, dpi, at);
         }
     }
 
@@ -252,18 +279,11 @@
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         wc.lpszClassName = L"HlebNotice";
         RegisterClassExW(&wc);   // again: refused, the first one stays
-        HDC screen = GetDC(nullptr);
-        HDC dc = CreateCompatibleDC(screen);
-        RECT r{ 0, 0, kNoticeW, LayoutNotice(dc, n).height };
-        DeleteDC(dc);
-        ReleaseDC(nullptr, screen);
-        const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        AdjustWindowRect(&r, style, FALSE);
-        const int w = r.right - r.left, h = r.bottom - r.top;
-        HWND hwnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, kAppTitle, style, (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2,
-                                    w, h, nullptr, nullptr, inst, nullptr);
+        HWND hwnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, kAppTitle, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0, kNoticeW, kNoticeW,
+                                    nullptr, nullptr, inst, nullptr);
         if (hwnd)
         {
+            FitNotice(hwnd, n, GetDpiForWindow(hwnd));
             SetTimer(hwnd, 1, 16, nullptr);
             ShowWindow(hwnd, SW_SHOWNORMAL);
             SetForegroundWindow(hwnd);

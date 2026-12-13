@@ -395,6 +395,7 @@ namespace autoopt
         double extraFromMedian = 0;
         bool extraCpu = false;     // the extra steps were taken because the CPU is the limit
         int target = 0;            // the rate aimed at, lowered when the card's own proved out of reach (0: the card's)
+        double heldLow = 0;        // out of reach or CPU-limited: the slow stretches when the search ended (the rate pinned from it)
         std::string driver;        // the card's driver when last measured (a change rechecks, keeps the rest)
     };
 
@@ -456,15 +457,19 @@ namespace autoopt
         s.stepFrom = s.extraFrom = -1;
         s.stepFromMedian = s.extraFromMedian = 0;
         s.settledMisses = 0;
+        s.heldLow = 0;
         s.cap = 60;
         s.target = 0;
         s.lastNote = why + ": measuring again from " + kLadder[std::clamp(s.rung, 0, kTop)].name;
         return s;
     }
 
+    // The real rate slow stretches of `low` can hold, at one of the runner's caps (20 is the lowest).
+    inline int PinFor(double low) { return low >= 57 ? 60 : low >= 37 ? 40 : low >= 27 ? 30 : 20; }
+
     // One session's lesson. `target`: the frame rate to hold (30). `maxExtra`: the lighter-world steps
     // the runtime offers (0: none, the ladder alone).
-    inline State Learn(State s, const Session& m, int target, int refreshHz, int maxExtra = 0)
+    inline State LearnStep(State s, const Session& m, int target, int refreshHz, int maxExtra)
     {
         maxExtra = std::clamp(maxExtra, 0, kMaxExtra);
         s.extra = std::min(s.extra, maxExtra);
@@ -561,6 +566,28 @@ namespace autoopt
             s.cap = target;
             s.lastNote = note.str();
             return s;
+        }
+
+        // The search ended without holding the target, and nothing lighter helps: the picture stays. A short rate is
+        // no news there (on a GTX 10 card the real rate is even pinned under the target), and searching again
+        // only moved the picture down, or up and down, every session. A new driver or emulator measures again.
+        if (s.phase == Phase::Unreachable || s.phase == Phase::CpuLimited)
+        {
+            if (!pass)
+            {
+                // The pinned rate follows the slow stretches down only when they miss it twice in a row.
+                if (m.lowFps >= PinFor(s.heldLow) * 0.9)
+                    s.settledMisses = 0;
+                else if (++s.settledMisses >= 2)
+                {
+                    s.heldLow = m.lowFps;
+                    s.settledMisses = 0;
+                }
+                note << (s.phase == Phase::CpuLimited ? "still limited by the CPU / emulation" : "still the most this card makes") << ", nothing changed";
+                s.lastNote = note.str();
+                return s;
+            }
+            s.settledMisses = 0;
         }
 
         if (s.phase == Phase::Settled)
@@ -665,6 +692,20 @@ namespace autoopt
         return s;
     }
 
+    inline State Learn(const State& before, const Session& m, int target, int refreshHz, int maxExtra = 0)
+    {
+        State s = LearnStep(before, m, target, refreshHz, maxExtra);
+        const auto ended = [](Phase p) { return p == Phase::Unreachable || p == Phase::CpuLimited; };
+        if (!ended(s.phase))
+            s.heldLow = 0;
+        else if (!ended(before.phase) || s.heldLow <= 0)
+        {
+            s.heldLow = s.lastLow;
+            s.settledMisses = 0;
+        }
+        return s;
+    }
+
     // The frame rate to aim at on this card. 30 where that is the fight (GTX 10 on emulated mesh shaders, under
     // 11 GB: an RTX 3070 makes about 30 in the city), 45 from 11 GB, 60 from 15 GB (RTX 4080, 5070 Ti).
     inline int TargetFor(const Hardware& h)
@@ -730,6 +771,7 @@ namespace autoopt
           << "extra_from_median=" << s.extraFromMedian << "\n"
           << "extra_cpu=" << (s.extraCpu ? 1 : 0) << "\n"
           << "target=" << s.target << "\n"
+          << "held_low=" << s.heldLow << "\n"
           << "driver=" << s.driver << "\n";
         return o.str();
     }
@@ -772,14 +814,16 @@ namespace autoopt
         s.extraFromMedian = f("extra_from_median");
         s.extraCpu = i("extra_cpu", 0) != 0;
         s.target = std::clamp(i("target", 0), 0, 60);
+        s.heldLow = f("held_low");
         s.driver = kv["driver"];
         return s;
     }
 
     // Frame generation on a mesh-emulating runtime (a GTX 10 card makes about 20 real frames a second).
     // While searching the real rate stays free, to see what the card makes, and each real frame is shown
-    // 3 times (4 above 60 Hz). Once the search is over the real rate is pinned to what the slow stretches
-    // hold, at one of the runner's caps (20, 30, 40, 60), and the multiplier fills the screen evenly from
+    // 3 times (4 above 60 Hz). Once it holds its target it is capped there; when the target proved out of reach the
+    // real rate is pinned to what the slow stretches held then (not to the last session's: one heavy mission would
+    // pin a card that makes 30 to 20, and the next session, capped at 20, would look too slow), at one of the runner's caps (20, 30, 40, 60), and the multiplier fills the screen evenly from
     // it: 20 x 3 on 60 Hz, 30 x 2. Without the pin 22 real frames x 3 would be 66 on a 60 Hz screen: uneven.
     struct FgPlan
     {
@@ -796,8 +840,9 @@ namespace autoopt
             p.multiplier = hz > 60 ? 4 : 3;
             return p;
         }
-        const int held = s.lastLow >= 57 ? 60 : s.lastLow >= 37 ? 40 : s.lastLow >= 27 ? 30 : 20;
-        p.cap = std::min(held, std::max(s.cap, 20));
+        p.cap = std::max(s.cap, 20);
+        if (s.phase != Phase::Settled)
+            p.cap = std::min(PinFor(s.heldLow > 0 ? s.heldLow : s.lastLow), p.cap);
         p.multiplier = std::clamp(hz / p.cap, 1, 4);
         return p;
     }

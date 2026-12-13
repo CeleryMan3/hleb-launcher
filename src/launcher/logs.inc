@@ -284,11 +284,15 @@
         return out;
     }
 
+    void FollowGame(HANDLE game);   // launcher.cpp, after debug_overlay.inc
+
     // After the launcher's window has closed on a started game: waits for it without a window, records the
     // session, and starts it again when F10 > Restart now asked for it (exit code 199, as Gimzzy's launch.ps1).
     void WatchGame()
     {
-        g_main = nullptr;
+        // Gone, not only hidden: a window that no longer answers holds up programs that ask every window.
+        if (const HWND hidden = std::exchange(g_main, nullptr); hidden && IsWindow(hidden))
+            DestroyWindow(hidden);
         // Both the menu and the loading cover may have asked to quit: one such message left over would close
         // the boxes below the moment they open.
         for (MSG left; PeekMessageW(&left, nullptr, 0, 0, PM_REMOVE);)
@@ -297,7 +301,7 @@
         {
             FILETIME made{}, gone{}, k{}, u{};
             const fs::path log = SessionLogFile();
-            WaitForSingleObject(g_runner, INFINITE);
+            FollowGame(g_runner);
             DWORD code = 0;
             GetExitCodeProcess(g_runner, &code);
             GetProcessTimes(g_runner, &made, &gone, &k, &u);

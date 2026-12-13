@@ -459,6 +459,65 @@ int main()
         CHECK(p.cap == 60 && p.multiplier == 1);   // the card holds the screen's rate: no generated frames
     }
 
+    // A GTX 10 card that settled at 30: one heavy session neither pins it to 20 nor lowers the picture.
+    {
+        Hardware ti;
+        ti.vramMB = 11264;
+        ti.caps.read = true;
+        ti.caps.mesh = false;
+        const auto blind = [](double fps, double low) {
+            std::vector<Interval> v(60);
+            for (std::size_t i = 0; i < v.size(); ++i)
+            {
+                v[i].fps = i < 10 ? low : fps;
+                v[i].frameMs = 1000 / v[i].fps;
+                v[i].draws = 3000;
+            }
+            return Summarize(v, false);
+        };
+        State s = LearnForCard(Fresh(ti, "x"), blind(36, 31), ti);
+        const int rung = s.rung;
+        CHECK(s.phase == Phase::Settled && PlanFrameGeneration(s, 60).cap == 30);
+        s = LearnForCard(s, blind(27, 22), ti);
+        CHECK(s.rung == rung && s.phase == Phase::Settled && PlanFrameGeneration(s, 60).cap == 30 && PlanFrameGeneration(s, 60).multiplier == 2);
+        s = LearnForCard(s, blind(30, 29), ti);
+        CHECK(s.rung == rung && s.phase == Phase::Settled && s.settledMisses == 0);
+
+        // CPU-limited at 22: the better picture comes back and stays, though the rate is then pinned to 20.
+        State c = Fresh(ti, "x");
+        for (int i = 0; i < 12; ++i)
+        {
+            const double cap = PlanFrameGeneration(c, 60).cap;
+            c = LearnForCard(c, blind(std::min(22.0, cap), std::min(20.0, cap)), ti);
+        }
+        CHECK(c.rung == Fresh(ti, "x").rung && c.phase == Phase::CpuLimited && PlanFrameGeneration(c, 60).cap == 20);
+
+        // Pinned at 30 from what was measured: one heavy session changes nothing, two in a row do.
+        State h = c;
+        h.heldLow = 28;
+        CHECK(PlanFrameGeneration(h, 60).cap == 30);
+        h = LearnForCard(h, blind(25, 21), ti);
+        CHECK(PlanFrameGeneration(h, 60).cap == 30);
+        CHECK(Load(Save(h)).heldLow == 28);
+        h = LearnForCard(h, blind(25, 21), ti);
+        CHECK(PlanFrameGeneration(h, 60).cap == 20 && h.rung == c.rung);
+
+        // An 8 GB RTX card at 25 whatever the picture, no card times: it stops, instead of going up and down.
+        Hardware rtx;
+        rtx.vramMB = 8192;
+        rtx.caps.read = rtx.caps.mesh = rtx.caps.barycentrics = true;
+        State r = Fresh(rtx, "x");
+        const int start = r.rung;
+        for (int i = 0; i < 6; ++i)
+        {
+            r = LearnForCard(r, blind(25, 22), rtx);
+            CHECK(i == 0 || (r.rung == start && r.phase == Phase::CpuLimited));
+        }
+        // It holds the target after all: settled.
+        r = LearnForCard(r, blind(34, 30), rtx);
+        CHECK(r.phase == Phase::Settled && r.heldLow == 0);
+    }
+
     // State round trip.
     {
         State s;

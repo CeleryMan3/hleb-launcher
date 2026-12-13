@@ -213,7 +213,7 @@ namespace
 
     Image DecodeImageBytes(const void* bytes, std::size_t size, UINT maxW, bool premultiplied = false);
 
-    // An image built into the exe (RCDATA id), at most maxW pixels wide (scaled by WIC).
+    // An image built into the exe (RCDATA id), maxW pixels wide (scaled by WIC).
     Image LoadImageResource(int id, UINT maxW, bool premultiplied = false)
     {
         HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
@@ -223,7 +223,7 @@ namespace
         return DecodeImageBytes(LockResource(data), SizeofResource(nullptr, res), maxW, premultiplied);
     }
 
-    // An image file's bytes (PNG, JPEG...) decoded, at most maxW pixels wide (any thread with COM).
+    // An image file's bytes (PNG, JPEG...) decoded, maxW pixels wide (any thread with COM).
     Image DecodeImageBytes(const void* bytes, std::size_t size, UINT maxW, bool premultiplied)
     {
         if (!bytes || !size)
@@ -241,11 +241,11 @@ namespace
             return {};
         UINT w = 0, h = 0;
         converter->GetSize(&w, &h);
-        if (w > maxW && w && h)
+        if (w != maxW && w && h)
         {
             ComPtr<IWICBitmapScaler> scaler;
             if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
-                SUCCEEDED(scaler->Initialize(converter.Get(), maxW, std::max<UINT>(1, h * maxW / w), WICBitmapInterpolationModeFant)))
+                SUCCEEDED(scaler->Initialize(converter.Get(), maxW, std::max<UINT>(1, h * maxW / w), w > maxW ? WICBitmapInterpolationModeFant : WICBitmapInterpolationModeCubic)))
                 return MakeImage(scaler.Get());
         }
         return MakeImage(converter.Get());
@@ -263,6 +263,38 @@ namespace
         AlphaBlend(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, 0, 0, img.w, img.h, bf);
         SelectObject(mem, old);
         DeleteDC(mem);
+    }
+
+    // --- The screen's scaling (Windows Settings > Display > Scale) ------------------------------------
+    // Everything is laid out in its own units (the window is 1200 x 675 of them); g_scale: pixels per unit.
+    float g_scale = 1;
+    void ScaleDc(HDC dc, float scale)
+    {
+        if (scale == 1)
+            return;
+        SetGraphicsMode(dc, GM_ADVANCED);
+        const XFORM x{ scale, 0, 0, scale, 0, 0 };
+        SetWorldTransform(dc, &x);
+    }
+    POINT ToUnits(POINT pixels)
+    {
+        return { static_cast<LONG>(std::floor(pixels.x / g_scale)), static_cast<LONG>(std::floor(pixels.y / g_scale)) };
+    }
+    // Sizes a window for w x h units at this DPI, smaller where the screen has not the room (never under 1:1), and
+    // centres it, or puts it at `at`.
+    void FitWindow(HWND hwnd, int w, int h, UINT dpi, const POINT* at = nullptr)
+    {
+        MONITORINFO mi{ sizeof(mi) };
+        GetMonitorInfoW(at ? MonitorFromPoint(*at, MONITOR_DEFAULTTONEAREST) : MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+        const RECT& work = mi.rcWork;
+        RECT frame{};
+        AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)), dpi);
+        const int fw = frame.right - frame.left, fh = frame.bottom - frame.top;
+        g_scale = std::max(1.0f, std::min({ dpi / 96.0f, static_cast<float>(work.right - work.left - fw) / w, static_cast<float>(work.bottom - work.top - fh) / h }));
+        const int cx = static_cast<int>(w * g_scale + 0.5f) + fw, cy = static_cast<int>(h * g_scale + 0.5f) + fh;
+        const POINT to = at ? *at : POINT{ (work.left + work.right - cx) / 2, std::max(work.top, (work.top + work.bottom - cy) / 2) };
+        SetWindowPos(hwnd, nullptr, to.x, to.y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd, nullptr, FALSE);
     }
 
     // --- Boxes, outlines, shadows and glows (anti-aliased, drawn at the device's resolution) ---------
@@ -549,7 +581,7 @@ namespace
         std::error_code ec;
         for (const auto& e : fs::directory_iterator(g_content / L"runtimes", ec))
             for (const wchar_t* exe : { L"vodka.exe", L"larp.exe" })
-                if (fs::exists(e.path() / exe, ec))
+                if (e.path().filename().wstring()[0] != L'.' && fs::exists(e.path() / exe, ec))   // .download, .old-...: Hleb's own, mid-install
                 {
                     found.push_back(e.path().filename().wstring());
                     break;
@@ -569,29 +601,27 @@ namespace
                 fit.push_back(r);
         return fit;
     }
-    // The runtime in use: the one chosen if it is still there, else the first (Gimzzy's first: it runs here).
-    // A card without mesh shaders (GTX 10): a runtime that emulates them, whatever else was chosen; the others
-    // would leave most of the world undrawn.
-    std::wstring ActiveRuntime()
+    // The ones Settings > Emulator goes through. A card without mesh shaders (GTX 10): those that emulate them, the
+    // others would leave most of the world undrawn. An AMD or Intel Arc card: LarpCity's builds for it (the others
+    // are made and tested on NVIDIA). Neither installed, or any other card: all that fit.
+    std::vector<std::wstring> ChoosableRuntimes()
     {
         std::vector<std::wstring> all = FittingRuntimes();
         if (all.empty())
             all = Runtimes();
+        std::vector<std::wstring> best;
+        if (CanUseMeshEmulation())
+            std::copy_if(all.begin(), all.end(), std::back_inserter(best), IsMeshEmulatingRuntime);
+        if (best.empty())
+            std::copy_if(all.begin(), all.end(), std::back_inserter(best), [](const std::wstring& r) { return RuntimeVendorFit(r) == 2; });
+        return best.empty() ? all : best;
+    }
+    // The runtime in use: the one chosen if it can be, else the first (Gimzzy's first: it runs here).
+    std::wstring ActiveRuntime()
+    {
+        const std::vector<std::wstring> all = ChoosableRuntimes();
         if (all.empty())
             return {};
-        if (CanUseMeshEmulation())
-        {
-            // Several that do (two versions of PascalVODKA): the one chosen.
-            if (IsMeshEmulatingRuntime(g_runtime) && std::find(all.begin(), all.end(), g_runtime) != all.end())
-                return g_runtime;
-            for (const std::wstring& r : all)
-                if (IsMeshEmulatingRuntime(r))
-                    return r;
-        }
-        // An AMD or Intel Arc card: LarpCity's build for it (the others are made and tested on NVIDIA).
-        for (const std::wstring& r : all)
-            if (RuntimeVendorFit(r) == 2)
-                return r;
         for (const std::wstring& r : all)
             if (_wcsicmp(r.c_str(), g_runtime.c_str()) == 0)
                 return r;
@@ -1147,7 +1177,8 @@ namespace
     fs::path RunnerPath()
     {
         const fs::path bin = BinDir();
-        return fs::exists(bin / L"vodka.exe") ? bin / L"vodka.exe" : bin / L"larp.exe";
+        std::error_code ec;
+        return fs::exists(bin / L"vodka.exe", ec) ? bin / L"vodka.exe" : bin / L"larp.exe";
     }
 
     bool IsRunnerName(const wchar_t* exe) { return _wcsicmp(exe, L"larp.exe") == 0 || _wcsicmp(exe, L"vodka.exe") == 0; }
@@ -1281,6 +1312,7 @@ namespace
             char buffer[1024];
             DWORD read = 0;
             const std::uint64_t until = GetTickCount64() + timeoutMs;
+            bool ended = false;
             while (GetTickCount64() < until)
             {
                 DWORD avail = 0;
@@ -1294,9 +1326,12 @@ namespace
                 {
                     while (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail && ReadFile(readPipe, buffer, sizeof(buffer), &read, nullptr) && read)
                         out.append(buffer, read);
+                    ended = true;
                     break;
                 }
             }
+            if (!ended && WaitForSingleObject(pi.hProcess, 500) != WAIT_OBJECT_0)
+                TerminateProcess(pi.hProcess, static_cast<UINT>(-1));   // hung: not left running behind the launcher
             GetExitCodeProcess(pi.hProcess, &exitCode);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
@@ -1419,6 +1454,7 @@ namespace
 std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "PascalVODKA 0.7.8"
     void ShowEmulators(std::size_t row = SIZE_MAX);              // Settings > Emulator, on that emulator's row
     std::size_t EmuIndexOf(const std::wstring& folder);          // emuupdate.inc
+    std::wstring EmuInstalled(std::size_t i, std::wstring* version = nullptr);
     void GetEmulator(std::size_t i, bool again = false);
     void ShowGame();
     void Play(HWND hwnd);
@@ -1508,7 +1544,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         WriteOptions();
         const fs::path content = g_content, bin = BinDir();
         const fs::path runner = RunnerPath(), title = GameDir() / kGameExe;
-        if (!fs::exists(runner))
+        std::error_code ec;
+        if (!fs::exists(runner, ec))
         {
             // Vodka on an NVIDIA RTX card; LarpCity on AMD and Intel (it has builds for them) and without AVX2.
             const bool larpcity = g_hw.vendor == autoopt::kAmd || g_hw.vendor == autoopt::kIntel || !g_hw.avx2;
@@ -1519,7 +1556,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 ShowEmulators();
             return false;
         }
-        if (!fs::exists(title))
+        if (!fs::exists(title, ec))
         {
             RememberGameDir({});   // gone
             if (AskWhereTheGameIs(notices::GameMoved()))
@@ -1528,7 +1565,6 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
         if (!EnsureNvidiaHeap(runner))   // NVIDIA: the shader heap at 2048 MiB (asks once if needed)
             return false;
-        std::error_code ec;
         fs::create_directories(content / L"cache", ec);
         fs::create_directories(content / L"data", ec);
         fs::create_directories(content / L"logs", ec);
@@ -1550,27 +1586,31 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         vars.push_back(P + L"DLSS_PATH=" + (bin / L"dlss").wstring());
         vars.push_back(P + L"FSR_PATH=" + (bin / L"fsr").wstring());
         vars.push_back(P + L"DS_TRIGGERS=1");
-        // Controls (Settings): the runner's own switch; "pad" never captures the mouse.
-        vars.push_back(P + L"CONTROLS=" + (g_controls == 1 ? L"pad" : g_controls == 2 ? L"mnk" : L"auto"));
+        // Vodka and PascalVODKA describe every pipeline again when a variable changes, even one they do not read
+        // (KeysPipelinesOnVariables): for them, what they do not read stays the same whatever Settings says.
+        const bool vodka = _wcsicmp(runner.filename().c_str(), L"vodka.exe") == 0;
+        // Controls (Settings): the runner's own switch; "pad" never captures the mouse. Vodka: VodkaKeyboard below.
+        vars.push_back(P + L"CONTROLS=" + (vodka ? L"auto" : g_controls == 1 ? L"pad" : g_controls == 2 ? L"mnk" : L"auto"));
         vars.push_back(P + L"PROMPTS=" + (g_controls == 2 ? L"keys" : L"auto"));
         vars.push_back(P + L"TRAINER=1");
-        // Display mode (Settings): windowed, borderless, or full screen (a borderless window over the monitor).
-        vars.push_back(P + L"DISPLAY_MODE=" + (g_display == 1 ? L"windowed" : g_display == 2 ? L"borderless" : L"fullscreen"));
+        // Display mode (Settings): windowed, borderless, or full screen (a borderless window over the monitor: the same on Vodka).
+        vars.push_back(P + L"DISPLAY_MODE=" + (g_display == 1 ? L"windowed" : g_display == 2 && !vodka ? L"borderless" : L"fullscreen"));
+        // Where LarpCity and Gimzzy put their performance line; always given, shown or not. Vodka has it there anyway.
+        if (!vodka)
+            vars.push_back(P + L"PANEL_CORNER=top-right");
         // Show FPS (Settings): the runner's small performance line (rate, frame time, 1 % low), top right.
         if (g_debug)
         {
             // Debug mode: the full performance panel from the start (F9 changes its size).
             vars.push_back(P + L"PERF_OVERLAY=medium");
-            vars.push_back(P + L"PANEL_CORNER=top-right");
         }
         else if (g_fps)
         {
             vars.push_back(P + L"PERF_OVERLAY=mini");
-            vars.push_back(P + L"PANEL_CORNER=top-right");
             // Vodka and PascalVODKA write a second rate in brackets after the game's own: what frame generation
             // shows. Two numbers read as a fault, and there is no switch for it: its colour ("ok") is the panel's
             // ground. The F10 menu's small "now" beside a setting has that colour too and goes with it.
-            if (P == L"LARP_" && _wcsicmp(RunnerPath().filename().wstring().c_str(), L"vodka.exe") == 0)
+            if (vodka)
                 vars.push_back(L"LARP_OVERLAY_THEME=bg=#15110e;ok=#15110e;accent=#e8ab67");
         }
         if (!g_mods)
@@ -1583,8 +1623,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         if (_wcsicmp(runner.filename().c_str(), L"larp.exe") == 0)
             ReadEnvFile(bin / L"extra-env.txt", vars);
         RunnerExtras(runner, bin, vars);
-        if (_wcsicmp(runner.filename().c_str(), L"vodka.exe") == 0)
+        if (vodka)
             VodkaKeyboard(bin, content / L"data", g_controls != 1);
+        CompatVariables(P, vars);   // Auto off too
         if (g_auto)
             AutoVariables(P, vars);
         ReadEnvFile(ConfigFile(L"extra-env.txt"), vars);   // the player's own LARP_* lines, last: they win
@@ -1681,8 +1722,12 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
         std::ifstream in(path, std::ios::binary);
         in.seekg(static_cast<std::streamoff>(g_splash.logRead));
-        std::string line;
-        while (std::getline(in, line))
+        // Whole lines only: one still being written is read when its end is there.
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        text.resize(text.rfind('\n') + 1);   // none: npos + 1 = 0
+        g_splash.logRead += text.size();
+        std::istringstream lines(text);
+        for (std::string line; std::getline(lines, line);)
         {
             std::string lower = line;
             std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -1711,7 +1756,6 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             else if (lower.find("compil") != std::string::npos || lower.find("pipeline") != std::string::npos)
                 g_splash.lastCompileLine = GetTickCount64();
         }
-        g_splash.logRead = size;
     }
 
     void PaintSplash(HWND hwnd)
@@ -1726,10 +1770,16 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         HBRUSH black = CreateSolidBrush(kGround);
         FillRect(mem, &c, black);
         DeleteObject(black);
+        const float scale = std::max(1.0f, GetDpiForWindow(hwnd) / 96.0f);
+        const LONG fullW = c.right, fullH = c.bottom;
+        ScaleDc(mem, scale);
+        c.right = static_cast<LONG>(c.right / scale);
+        c.bottom = static_cast<LONG>(c.bottom / scale);
         if (g_loafBig)
         {
-            const int x = (c.right - g_loafBig.w) / 2, y = (c.bottom - g_loafBig.h) / 2 - 24;
-            DrawAlpha(mem, RECT{ x, y, x + g_loafBig.w, y + g_loafBig.h }, g_loafBig);
+            const int w = 480, h = g_loafBig.h * w / g_loafBig.w;
+            const int x = (c.right - w) / 2, y = (c.bottom - h) / 2 - 24;
+            DrawAlpha(mem, RECT{ x, y, x + w, y + h }, g_loafBig);
         }
         const int cy = c.bottom - 60;
         if (!g_splash.ready)
@@ -1773,7 +1823,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             SelectObject(mem, g_font.glyph);
             DrawGlyph(mem, x + textW + 16, cy, true);
         }
-        BitBlt(dc, 0, 0, c.right, c.bottom, mem, 0, 0, SRCCOPY);
+        if (scale != 1)
+            ModifyWorldTransform(mem, nullptr, MWT_IDENTITY);
+        BitBlt(dc, 0, 0, fullW, fullH, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp);
         DeleteDC(mem);
@@ -2594,7 +2646,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         {
         case RowKind::Runtime:
         {
-            const std::vector<std::wstring> all = FittingRuntimes();
+            const std::vector<std::wstring> all = ChoosableRuntimes();
             const std::wstring now = ActiveRuntime();
             std::size_t k = 0;
             for (std::size_t i = 0; i < all.size(); ++i)
@@ -3036,7 +3088,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                                         : T(L"Start a new story.", L"Commence une nouvelle histoire."));
         if (g_loafDark)
         {
-            const int w = g_loafDark.w, h = g_loafDark.h;
+            const int w = 432, h = g_loafDark.h * w / g_loafDark.w;
             const int x = (big.left + big.right - w) / 2, y = big.top + 56;
             DrawAlpha(dc, RECT{ x, y, x + w, y + h }, g_loafDark);
         }
@@ -3059,7 +3111,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
     }
 
-    // --- Layout (the window is a fixed 1200 x 675) -----------------------------------------
+    // --- Layout (the window is a fixed 1200 x 675, scaled as the screen is) -----------------------------------------
     void Layout()
     {
         g_tiles[0] = { kMargin48, 112, 776, 584 };
@@ -3081,11 +3133,12 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         HDC dc = CreateCompatibleDC(target);
         HBITMAP frame = CreateCompatibleBitmap(target, window.right, window.bottom);
         HGDIOBJ oldFrame = SelectObject(dc, frame);
-        RECT client = window;
-        DrawBackground(dc, client);
+        DrawBackground(dc, window);
+        ScaleDc(dc, g_scale);
+        const RECT client{ 0, 0, kWidth, kHeight };
         SetBkMode(dc, TRANSPARENT);
         // Hleb's mark: on the left over the menu, on the right facing a page's title.
-        const int tw = TextWidth(dc, g_font.logo, L"hleb"), iw = g_loaf.w, ih = g_loaf.h;
+        const int tw = TextWidth(dc, g_font.logo, L"hleb"), iw = 52, ih = g_loaf ? g_loaf.h * iw / g_loaf.w : 0;
         const int x = g_screen == Screen::Menu ? kMargin48 : client.right - kMargin48 - tw - 12 - iw;
         if (g_loaf)
             DrawAlpha(dc, RECT{ x, 64 - ih / 2, x + iw, 64 - ih / 2 + ih }, g_loaf);
@@ -3106,7 +3159,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
         if (NoticeOpen())
             PaintNotice(dc, client);
-        ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
+        if (g_scale != 1)
+            ModifyWorldTransform(dc, nullptr, MWT_IDENTITY);
         BitBlt(target, 0, 0, window.right, window.bottom, dc, 0, 0, SRCCOPY);
         SelectObject(dc, oldFrame);
         DeleteObject(frame);
@@ -3318,7 +3372,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             else if (act == Act::Ok)
                 ActivateTile(hwnd, g_tileFocus);
             else if (act == Act::Back)
-                DestroyWindow(hwnd);
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);   // as the window's X: it asks first while an emulator installs
             break;
         case Screen::Settings:
             if (act == Act::Up || act == Act::Down)
@@ -3400,6 +3454,24 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
 
 #include "debug_overlay.inc"
 
+    // Waits for the game to end. Debug mode's log window, the only one left then, stays alive meanwhile.
+    void FollowGame(HANDLE game)
+    {
+        for (;;)
+        {
+            const DWORD woke = MsgWaitForMultipleObjects(1, &game, FALSE, g_debug ? 250 : INFINITE, QS_ALLINPUT);
+            if (woke == WAIT_FAILED)
+                WaitForSingleObject(game, INFINITE);
+            if (woke == WAIT_FAILED || woke == WAIT_OBJECT_0)
+                break;
+            for (MSG msg; PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE);)
+                DispatchMessageW(&msg);
+            if (g_debug)
+                debugview::Tick();
+        }
+        debugview::Hide();
+    }
+
     // Settings > Emulator, on one emulator's own row (its update row) when given. Without the window: Hleb is
     // started again, on that page.
     void ShowEmulators(std::size_t row)
@@ -3429,7 +3501,13 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         switch (msg)
         {
         case WM_DPICHANGED:
-            break;
+        {
+            // Another scale chosen in Windows, or the window dragged to a screen with another one.
+            const auto* to = reinterpret_cast<const RECT*>(lp);
+            const POINT at{ to->left, to->top };
+            FitWindow(hwnd, kWidth, kHeight, HIWORD(wp), &at);
+            return 0;
+        }
         case WM_CREATE:
         {
             g_main = hwnd;
@@ -3443,6 +3521,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             POINT pt;
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt);
+            pt = ToUnits(pt);
             if (LOWORD(lp) == HTCLIENT && OverSomething(pt))
             {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -3452,7 +3531,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
         case WM_MOUSEMOVE:
         {
-            const POINT pt = POINT{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            const POINT pt = ToUnits({ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) });
             // Windows also sends this with the mouse still; only a real move counts as using it.
             static POINT lastMouse{ -1, -1 };
             if (lastMouse.x >= 0 && std::abs(pt.x - lastMouse.x) + std::abs(pt.y - lastMouse.y) > 2)
@@ -3483,7 +3562,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             return 0;
         case WM_LBUTTONDOWN:
         {
-            const POINT pt = POINT{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            const POINT pt = ToUnits({ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) });
             SetCapture(hwnd);
             UsingPad(hwnd, false);
             if (g_screen == Screen::Settings)
@@ -3510,7 +3589,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
         case WM_LBUTTONUP:
         {
-            const POINT pt = POINT{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            const POINT pt = ToUnits({ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) });
             ReleaseCapture();
             if (g_dragMusic)
             {
@@ -3770,7 +3849,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
             Sleep(100);
         LoadAutoState();
         std::vector<std::wstring> vars;
-        AutoVariables(L"LARP_", vars);
+        CompatVariables(L"LARP_", vars);
+        if (g_auto)
+            AutoVariables(L"LARP_", vars);
         KeepLastOfEach(vars);
         // What the start would move into settings.ini (Vodka / LarpCity), shown on a copy: the real file is left alone.
         std::vector<std::string> moved;
@@ -3858,14 +3939,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc);
 
-    RECT r{ 0, 0, kWidth, kHeight };
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    AdjustWindowRect(&r, style, FALSE);
-    const int w = r.right - r.left, h = r.bottom - r.top;
-    HWND hwnd = CreateWindowW(kClassName, kAppTitle, style, (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h,
+    HWND hwnd = CreateWindowW(kClassName, kAppTitle, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, kWidth, kHeight,
                               nullptr, nullptr, inst, nullptr);
     if (!hwnd)
         return 1;
+    FitWindow(hwnd, kWidth, kHeight, GetDpiForWindow(hwnd));
+    if (g_scale > 1)   // the drawings again, smooth at this scale (the mark from the large one)
+    {
+        g_loaf = LoadImageResource(35, static_cast<UINT>(52 * g_scale), true);
+        g_loafBig = LoadImageResource(35, static_cast<UINT>(480 * g_scale), true);
+        g_loafDark = LoadImageResource(32, static_cast<UINT>(432 * g_scale), true);
+    }
     const wchar_t* cmd = GetCommandLineW();
     if (!snapshotDir.empty())
     {

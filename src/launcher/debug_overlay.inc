@@ -32,13 +32,28 @@ namespace debugview
 
     Level LevelOf(const std::string& s)
     {
+        // The runner's own lines say their level after the time ("2026-12-13T09:12:37.307006Z  INFO ..."): that one
+        // counts, not the words after it ("refused=0" in a summary is no error).
+        if (const std::size_t z = s.find("Z "); z != std::string::npos && z < 40 && s.find('T') < z)
+        {
+            const std::size_t from = s.find_first_not_of(' ', z + 1);
+            const std::string said = from == std::string::npos ? std::string() : s.substr(from, s.find(' ', from) - from);
+            if (said == "ERROR")
+                return Level::Error;
+            if (said == "WARN")
+                return Level::Warn;
+            if (said == "DEBUG" || said == "TRACE")
+                return Level::Debug;
+            if (said == "INFO")
+                return Level::Info;
+        }
         std::string l = s;
         for (char& c : l)
             c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (l.find("error") != std::string::npos || l.find("panic") != std::string::npos || l.find("failed") != std::string::npos ||
             l.find("crash") != std::string::npos || l.find("exception") != std::string::npos || l.find("refused") != std::string::npos)
             return Level::Error;
-        if (l.find("warn") != std::string::npos || l.find("not loaded") != std::string::npos || l.find("missing") != std::string::npos ||
+        if (l.find("warn") != std::string::npos || l.find("not loaded") != std::string::npos || (l.find("missing") != std::string::npos && l.find(" 0 missing") == std::string::npos) ||
             l.find("timeout") != std::string::npos || l.find("kick") != std::string::npos || l.find("lost") != std::string::npos)
             return Level::Warn;
         if (l.find("debug") != std::string::npos || l.find("trace") != std::string::npos)

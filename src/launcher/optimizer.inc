@@ -176,9 +176,13 @@
     {
         char ids[32];
         snprintf(ids, sizeof(ids), "%04x:%04x", g_hw.vendor, g_hw.device);
+        // The game not found at this start (its drive unplugged, the search still running): taken as the one learnt with.
+        const fs::path dir = GameDir();
+        std::string game = dir.empty() ? "none" : FileStamp(dir / kGameExe);
+        if (const std::size_t at = g_opt.fingerprint.rfind('|'); game == "none" && at != std::string::npos)
+            game = g_opt.fingerprint.substr(at + 1);
         // Not the driver: a new one rechecks what was learnt instead of starting over (LoadAutoState).
-        return std::string(ids) + "|" + Narrow(RunnerPath().filename().wstring()) + " " + FileStamp(RunnerPath()) + "|" +
-               FileStamp(GameDir() / kGameExe);
+        return std::string(ids) + "|" + Narrow(RunnerPath().filename().wstring()) + " " + FileStamp(RunnerPath()) + "|" + game;
     }
 
     // One file per runtime: each learns its own settings (and Settings > Runtime compares them).
@@ -345,7 +349,18 @@
         if (Ask(notices::EmulatorIncomplete(EmuTitle(now), files, i != SIZE_MAX)) != 0)
             return;
         if (i != SIZE_MAX)
+        {
+            // What is installed is the newest version: chosen from here on, or Play would stay on the older, broken one.
+            if (const std::wstring newest = EmuInstalled(i); !newest.empty() && newest != now)
+            {
+                g_runtime = newest;
+                g_optLoaded = false;
+                WritePrefs();
+                WriteOptions();
+                RefreshAutoValues();
+            }
             GetEmulator(i, true);
+        }
         else
             ShellExecuteW(g_main, L"explore", (g_content / L"runtimes" / now).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
@@ -508,6 +523,46 @@
         return {};
     }
 
+    // What the emulator needs on this card whoever chooses the picture settings: given with Auto-optimize off too.
+    // Constant from one start to the next (KeysPipelinesOnVariables).
+    void CompatVariables(const std::wstring& P, std::vector<std::wstring>& vars)
+    {
+        if (P != L"LARP_")
+            return;
+        if (_wcsicmp(RunnerPath().filename().wstring().c_str(), L"vodka.exe") == 0)
+        {
+            // Its maintainer's workaround for the decompression-cache crash of 0.6.2 and later; it also cut
+            // driving stalls (vodka #820, #853, #1007).
+            vars.push_back(L"LARP_INFLATE_CACHE_MB=0");
+            // 8 threads or fewer: the shader threads at high priority starve the game's own (vodka #1007, PR #1052).
+            if (g_hw.threads > 0 && g_hw.threads <= 8)
+                vars.push_back(L"LARP_THIN_PRIORITY=normal");
+        }
+        if (wchar_t v[16]{}; GetEnvironmentVariableW(L"HLEB_PRETEND_GPU", v, 16))
+            vars.push_back(L"LARP_PRETEND_GPU=" + std::wstring(v));
+        if (!OnMeshEmulation())
+            return;
+        // Pretending: the shaders translated for a card without inline ray queries, kept apart from the real card's.
+        if (GetEnvironmentVariableW(L"HLEB_PRETEND_GPU", nullptr, 0) > 0)
+            vars.push_back(L"LARP_RT_MISS=1");
+        // A GTX 10 card on PascalVODKA: what its Run-Pascal.cmd sets, tested on a GTX 1080 Ti by its authors.
+        // The indirect-light stand-in (without it interiors go dark: nothing builds the ray-tracing structures
+        // the title's indirect light reads); the three indirect-light programs that walk those structures left
+        // out (white grain indoors); far shadow cascades without their mesh draws (frames, measured there).
+        const fs::path bin = g_content / L"runtimes" / ActiveRuntime();
+        vars.push_back(L"LARP_AMBIENT=0.8");
+        vars.push_back(L"LARP_AMBIENT_ASIDE=1");
+        vars.push_back(L"LARP_AMBIENT_SPECULAR=0.4");   // its own launcher's value; 0 left interiors dark (pascalvodka #2, #3)
+        std::error_code ec;
+        if (fs::exists(bin / L"ambient-live.txt", ec))
+            vars.push_back(L"LARP_AMBIENT_LIVE=" + (bin / L"ambient-live.txt").wstring());
+        vars.push_back(L"LARP_SKIP_PIPELINES=f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0");
+        vars.push_back(L"LARP_SKIP_SHADOW_MESH=far");
+        // Frame generation, when it is on: the HUD drawn on top, not smeared; a fast turn (8 degrees) shows the real frame.
+        vars.push_back(L"LARP_FG_HUDLESS=1");
+        vars.push_back(L"LARP_FG_TURN_RESET=8");
+    }
+
     // The runner's variables the auto-optimizer adds, after the launcher's own (later ones win, see
     // KeepLastOfEach).
     void AutoVariables(const std::wstring& P, std::vector<std::wstring>& vars)
@@ -519,38 +574,13 @@
         // Off unless the player chose it in F10: the rate measured is the game's own frames either way.
         if (const std::string fg = PlayersValue("frame_generation"); fg.empty() || fg == "default")
             vars.push_back(P + L"FRAME_GENERATION=off");
-        if (P == L"LARP_" && _wcsicmp(RunnerPath().filename().wstring().c_str(), L"vodka.exe") == 0)
-        {
-            // Its maintainer's workaround for the decompression-cache crash of 0.6.2 and later; it also cut
-            // driving stalls (vodka #820, #853, #1007).
-            vars.push_back(L"LARP_INFLATE_CACHE_MB=0");
-            // 8 threads or fewer: the shader threads at high priority starve the game's own (vodka #1007, PR #1052).
-            if (g_hw.threads > 0 && g_hw.threads <= 8)
-                vars.push_back(L"LARP_THIN_PRIORITY=normal");
-        }
-        // A GTX 10 card on PascalVODKA: what its Run-Pascal.cmd sets, tested on a GTX 1080 Ti by its authors.
-        // The indirect-light stand-in (without it interiors go dark: nothing builds the ray-tracing structures
-        // the title's indirect light reads); the three indirect-light programs that walk those structures left
-        // out (white grain indoors); far shadow cascades without their mesh draws (frames, measured there).
-        if (wchar_t v[16]{}; GetEnvironmentVariableW(L"HLEB_PRETEND_GPU", v, 16) && P == L"LARP_")
-            vars.push_back(L"LARP_PRETEND_GPU=" + std::wstring(v));
         if (P == L"LARP_" && OnMeshEmulation())
         {
-            const fs::path bin = g_content / L"runtimes" / ActiveRuntime();
-            vars.push_back(L"LARP_AMBIENT=0.8");
-            vars.push_back(L"LARP_AMBIENT_ASIDE=1");
-            vars.push_back(L"LARP_AMBIENT_SPECULAR=0.4");   // its own launcher's value; 0 left interiors dark (pascalvodka #2, #3)
-            std::error_code ec;
-            if (fs::exists(bin / L"ambient-live.txt", ec))
-                vars.push_back(L"LARP_AMBIENT_LIVE=" + (bin / L"ambient-live.txt").wstring());
-            vars.push_back(L"LARP_SKIP_PIPELINES=f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0");
-            vars.push_back(L"LARP_SKIP_SHADOW_MESH=far");
             vars.push_back(L"LARP_SHARPENING=0.5");
             // Frame generation: about 20 real frames a second is what a GTX 1080 Ti makes here, so the layer's own
             // generator (MVFG, runs on any card) fills the screen: 3 shown per real frame on a 60 Hz screen
             // (20 x 3 = 60, even), 4 above. The runner's frame-rate line still counts real frames only (one per
-            // title present), so the learning above measures what the card really makes. A fast turn shows the
-            // real frame (8 degrees); the HUD is drawn on top, not smeared.
+            // title present), so the learning above measures what the card really makes.
             // Once learnt, the real rate is pinned (LARP_FRAME_RATE, AutoBeforeLaunch) so the shown frames land
             // evenly: PlanFrameGeneration.
             const autoopt::FgPlan fg = autoopt::PlanFrameGeneration(g_opt, g_hw.refreshHz);
@@ -558,8 +588,6 @@
             {
                 vars.push_back(L"LARP_FRAME_GENERATOR=mvfg");
                 vars.push_back(L"LARP_FRAME_GENERATION=" + std::to_wstring(fg.multiplier) + L"x");
-                vars.push_back(L"LARP_FG_HUDLESS=1");
-                vars.push_back(L"LARP_FG_TURN_RESET=8");
             }
             // NVIDIA Reflex off: measured on a GTX 1080 Ti, about 5% more frames at 58% render size and none lost
             // at 40%; boost cost 1.5% (vp-fraps/pascal-gtx10, docs/NOTES.md). Written out: the runner's default is on.
@@ -779,10 +807,9 @@
     // `path`: settings.ini (a copy for --auto-status); `moved`, if given, gets each "key = value" written.
     // A key an earlier start wrote that Auto no longer gives (other emulator, fewer lighter-world steps) goes back
     // to "default", unless the player changed it since.
+    // With Auto off only the frame-rate limit of Settings moves; the rest of the file is the player's.
     void MoveAutoToSettingsIni(std::vector<std::wstring>& vars, const fs::path& path, std::vector<std::string>* moved = nullptr)
     {
-        if (!g_auto)
-            return;
         const bool keyed = KeysPipelinesOnVariables();
         std::vector<std::string> lines;
         {
@@ -805,7 +832,7 @@
             std::string value = eq == std::wstring::npos ? "" : Narrow(it->substr(eq + 1));
             const char* key = nullptr;
             for (const auto& k : kAutoKeys)
-                if (_wcsicmp(name.c_str(), k.first) == 0)
+                if (_wcsicmp(name.c_str(), k.first) == 0 && (g_auto || name == L"LARP_FRAME_RATE"))
                     key = k.second;
             if (key && std::string(key) == "upscaler_mode")
             {
@@ -844,6 +871,11 @@
         {
             if (wrote.count(key))
                 continue;
+            if (!g_auto)
+            {
+                wrote[key] = value;   // still Auto's, for when it is on again
+                continue;
+            }
             for (std::string& l : lines)
                 if (const auto e = l.find('='); e != std::string::npos && l[0] != '#' && l[0] != ';' && trim(l.substr(0, e)) == key && trim(l.substr(e + 1)) == value)
                 {

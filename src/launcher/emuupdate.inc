@@ -66,7 +66,7 @@
         return g_hw.vendor == autoopt::kAmd ? L"-amd" : g_hw.vendor == autoopt::kIntel ? L"-arc" : L"";
     }
     // The installed folder of this emulator (the newest if several), its version in *version.
-    std::wstring EmuInstalled(std::size_t i, std::wstring* version = nullptr)
+    std::wstring EmuInstalled(std::size_t i, std::wstring* version)
     {
         const std::wstring head = std::wstring(kEmuSources[i].prefix) + L"-", tail = EmuSuffix(i);
         std::wstring best, bestVersion;
@@ -228,6 +228,7 @@
     {
         if (g_emuBusy.exchange(true))
             return;
+        ProbeHardware();   // here, not first on the thread below: both would fill it in
         {
             std::lock_guard<std::mutex> lock(g_emuLock);
             for (EmuInfo& e : g_emu)
@@ -575,8 +576,28 @@
             }
             setStep(T(L"Installing", L"Installation"));
             const std::wstring name = std::wstring(kEmuSources[i].prefix) + L"-" + info.latest + EmuSuffix(i);
-            const fs::path dest = runtimes / name;
-            if (fs::exists(dest, ec))
+            const fs::path dest = runtimes / name, aside = runtimes / (L".old-" + name);
+            // Antivirus still reads the new files for a moment: tried again for 10 seconds.
+            const auto moveTo = [&ec](const fs::path& from, const fs::path& to) {
+                for (int tries = 0; tries < 20; ++tries)
+                {
+                    fs::rename(from, to, ec);
+                    if (!ec)
+                        return true;
+                    Sleep(500);
+                }
+                return false;
+            };
+            const auto blocked = [&] {
+                fs::remove_all(work, ec);
+                return fail(T(L"Windows didn't let Hleb put it in the emulators folder. An antivirus may still be checking it: wait a minute, then try again.",
+                              L"Windows n'a pas laissé Hleb le placer dans le dossier des émulateurs. Un antivirus le vérifie peut-être encore : attendez une minute, puis réessayez."));
+            };
+            // Hleb was closed between the two moves below, an earlier time: the old one back first.
+            if (!fs::exists(dest, ec) && OwnRuntimeFolder(aside))
+                moveTo(aside, dest);
+            const bool again = fs::exists(dest, ec);
+            if (again)
             {
                 if (!OwnRuntimeFolder(dest))
                 {
@@ -588,22 +609,20 @@
                 for (const wchar_t* keys : { L"bindings.ini", L"controls.ini" })
                     if (fs::exists(dest / keys, ec))
                         fs::copy_file(dest / keys, runner / keys, fs::copy_options::overwrite_existing, ec);
-                fs::remove_all(dest, ec);
+                // Out of the way, not deleted: it comes back if the new one cannot take its place.
+                if (OwnRuntimeFolder(aside))
+                    fs::remove_all(aside, ec);
+                if (!moveTo(dest, aside))
+                    return blocked();
             }
-            // Antivirus still reads the new files for a moment: tried again for 10 seconds.
-            for (int tries = 0; tries < 20; ++tries)
+            if (!moveTo(runner, dest))
             {
-                fs::rename(runner, dest, ec);
-                if (!ec)
-                    break;
-                Sleep(500);
+                if (again)
+                    moveTo(aside, dest);
+                return blocked();
             }
-            if (ec)
-            {
-                fs::remove_all(work, ec);
-                return fail(T(L"Windows didn't let Hleb put it in the emulators folder. An antivirus may still be checking it: wait a minute, then try again.",
-                              L"Windows n'a pas laissé Hleb le placer dans le dossier des émulateurs. Un antivirus le vérifie peut-être encore : attendez une minute, puis réessayez."));
-            }
+            if (again && OwnRuntimeFolder(aside))
+                fs::remove_all(aside, ec);
             fs::remove_all(work, ec);
             // The old version's shader cache and learnt settings carry over; its folder goes.
             if (!info.installed.empty() && _wcsicmp(info.installed.c_str(), name.c_str()) != 0)
