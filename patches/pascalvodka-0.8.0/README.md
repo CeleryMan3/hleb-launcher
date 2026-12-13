@@ -1,6 +1,6 @@
 # Fixes for PascalVODKA 0.8.0
 
-35 fixes from LarpCity and Vodka that [PascalVODKA](https://github.com/CheatoOfficial/pascalvodka) 0.8.0 does not have, merged by hand where its code differs.
+40 fixes from LarpCity, Vodka and Gimzzy that [PascalVODKA](https://github.com/CheatoOfficial/pascalvodka) 0.8.0 does not have, merged by hand where its code differs.
 
 **Not run in the game yet.** They apply cleanly to the commit below, the result compiles for Windows, and its unit tests pass under Wine, except two in larp-gpu that fail the same way without these patches. Hleb does not use them: it still downloads PascalVODKA's own releases.
 
@@ -13,7 +13,7 @@ git checkout 501f43c4a21a677ea1c97deb7a05bd6b64a7df2c
 git am /path/to/patches/pascalvodka-0.8.0/*.patch
 ```
 
-The code belongs to the authors of the linked pull requests and is under GPL-3.0. Patches 29 to 35 are larger speed and Wine changes; 1 to 28 can be used without them.
+The code belongs to the authors of the linked pull requests and is under GPL-3.0. Patches 29 to 35 are larger speed and Wine changes; 1 to 28 can be used without them. Patch 40 changes three replacement shaders: the shader-replace folder of the build has to come along with the program.
 
 | Patch | From | What it does |
 | --- | --- | --- |
@@ -52,3 +52,8 @@ The code belongs to the authors of the linked pull requests and is under GPL-3.0
 | 0033 | [larpcity 4195](https://github.com/larpcity/larp/pull/4195) | borderless fullscreen asks Wine for a true popup window |
 | 0034 | [larpcity 5476](https://github.com/larpcity/larp/pull/5476) | a new heap for copies is made outside the lock other threads wait on |
 | 0035 | [larpcity 1596](https://github.com/larpcity/larp/pull/1596) | many threads read the title's memory views at once |
+| 0036 | [larpcity 6324](https://github.com/larpcity/larp/pull/6324) | zeros for root views and heap tables that are not set; vertex and index views cut to their copy |
+| 0037 | [larpcity 6285](https://github.com/larpcity/larp/pull/6285) | deferred rectangle copies wait for the release of the piece they read |
+| 0038 | [larpcity 3392](https://github.com/larpcity/larp/pull/3392) | many small writes in one piece of a buffer are compared once |
+| 0039 | [larpcity 6364](https://github.com/larpcity/larp/pull/6364) (in part) | updates of a ray-tracing structure reuse the indices its build decoded |
+| 0040 | [gimzzy 42](https://git.gtahub.st/gimzzy/GimzzyLarp/pulls/42) | ray-traced sun shadows test the alpha of leaves |

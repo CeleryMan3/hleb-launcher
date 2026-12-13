@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 01:54:39 +0200
-Subject: [PATCH 09/35] vodka/1146: larp-gpu: smaller whole buffers where
+Subject: [PATCH 09/40] vodka/1146: larp-gpu: smaller whole buffers where
  reserved ones are off
 
 

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 01:55:21 +0200
-Subject: [PATCH 16/35] larp/6369: bound every ray-tracing build by its range
+Subject: [PATCH 16/40] larp/6369: bound every ray-tracing build by its range
  (NVIDIA Xid 13/109 under Wine)
 
 

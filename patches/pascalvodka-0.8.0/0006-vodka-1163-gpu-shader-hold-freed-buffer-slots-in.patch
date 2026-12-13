@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 01:54:37 +0200
-Subject: [PATCH 06/35] vodka/1163: gpu/shader: hold freed buffer slots in
+Subject: [PATCH 06/40] vodka/1163: gpu/shader: hold freed buffer slots in
  release builds and guard ResourceHeap t255 loads (larp-amd #209)
 
 

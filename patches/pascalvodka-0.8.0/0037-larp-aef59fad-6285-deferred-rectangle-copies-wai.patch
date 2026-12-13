@@ -1,0 +1,401 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 02:35:36 +0200
+Subject: [PATCH 37/40] larp aef59fad (#6285): deferred rectangle copies wait
+ for the piece's release
+
+
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index a36b3cd4..f835a3ba 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3011,6 +3011,62 @@ macro_rules! once {
+     }};
+ }
+ 
++/// Records the expansion of a checked range of whole rectangles.
++/// Returns false for a piece address with no live piece at recording time.
++///
++/// # Safety
++/// The list must own writable scratch at `to` for twice `vertex_len` bytes
++/// through every submission. A non-piece source must be a checked title buffer.
++unsafe fn defer_rect_read(
++    list: &HostList,
++    from: u64,
++    vertex_len: u64,
++    to: usize,
++    stride: usize,
++    elements: Vec<(u32, u32)>,
++) -> bool {
++    let (from, piece) = crate::pieces::readable_piece(from, vertex_len, crate::pieces::Reader::Rects);
++    if crate::pieces::holds(from, 1) {
++        return false;
++    }
++    let (from, len) = (from as usize, vertex_len as usize);
++    list.defer_host_read(from as *const u8, len, move || {
++        // Wait for mapping changes before taking the pieces lock.
++        let _mapped = crate::watch::title_memory_reading(from, len);
++        // SAFETY: the caller checked the doubled size and owns the scratch through submission.
++        let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len * 2) };
++        if let Some(piece) = piece {
++            // Deferred reads execute serially on the submitting thread. Grow its
++            // snapshot outside STATE, then recheck ownership under the copy lock.
++            thread_local! {
++                static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
++            }
++            let copied = SNAPSHOT.with_borrow_mut(|src| {
++                if src.len() < len {
++                    // A stale or padded range must not grow the snapshot.
++                    piece.with_source(from, len, || Some(()))?;
++                    src.resize(len, 0);
++                }
++                piece.with_source(from, len, || {
++                    crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), len).then_some(())
++                })?;
++                // Expansion only needs the snapshot, so release can proceed now.
++                crate::primitive::expand_rects(&src[..len], dst, stride, elements.iter().copied());
++                Some(())
++            });
++            if copied.is_none() {
++                dst.fill(0);
++                crate::pieces::rects_gone();
++            }
++            return;
++        }
++        // SAFETY: the caller checked the title buffer and its mapping is held.
++        let src = unsafe { std::slice::from_raw_parts(from as *const u8, len) };
++        crate::primitive::expand_rects(src, dst, stride, elements.iter().copied());
++    });
++    true
++}
++
+ /// The scratch (or vertex-range) size `rects * factor * stride`, refusing
+ /// overflow instead of wrapping: a wrapped size would hand the GPU a tiny
+ /// buffer for a huge draw.
+@@ -8462,51 +8518,13 @@ impl State {
+             let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+                 return false;
+             };
+-            // A piece's address is not memory: its system copy is read
+-            // (`crate::pieces`).
+-            let address = from;
+-            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
+-            // No live piece behind a piece's address: nothing to read.
+-            if crate::pieces::holds(from, 1) {
++            let elements =
++                p.inputs[usize::from(start)..usize::from(end)].iter().map(|e| (e.offset, e.format)).collect();
++            // SAFETY: the list owns the scratch allocation for all submissions.
++            if !unsafe { defer_rect_read(list, from, rects * 3 * stride, to as usize, stride as usize, elements) } {
+                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
+                 return false;
+             }
+-            // A piece's system copy lies in the streaming allocator's arena,
+-            // whose blocks' pages are decommitted at their release
+-            // (`crate::pager`), which nothing orders with the submission
+-            // that reads them.
+-            let system_copy = from != address;
+-            let (from, to, stride) = (from as usize, to as usize, stride as usize);
+-            let n = rects as usize;
+-            let inputs = p.inputs.clone();
+-            list.defer_host_read(from as *const u8, n * 3 * stride, move || {
+-                let elements = inputs[usize::from(start)..usize::from(end)].iter().map(|e| (e.offset, e.format));
+-                // The vertices are read in place, at submission: no change
+-                // of mapping under the read (see
+-                // `crate::watch::title_memory_reading`).
+-                let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
+-                // SAFETY: the scratch memory is the list's.
+-                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
+-                if system_copy {
+-                    // A piece's system copy may be gone by now: copied with
+-                    // a read that fails instead of faulting. Gone, the
+-                    // vertices are zeros: every vertex the same, triangles
+-                    // of no area, nothing drawn (but by a vertex shader
+-                    // that places vertices by `SV_VertexID`).
+-                    let mut src = vec![0u8; n * 3 * stride];
+-                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
+-                        crate::primitive::expand_rects(&src, dst, stride, elements);
+-                    } else {
+-                        dst.fill(0);
+-                        crate::pieces::rects_gone();
+-                    }
+-                    return;
+-                }
+-                // SAFETY: the vertices lie in a title buffer (checked when
+-                // recorded).
+-                let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
+-                crate::primitive::expand_rects(src, dst, stride, elements);
+-            });
+             let view = D3D12_VERTEX_BUFFER_VIEW {
+                 BufferLocation: gpu,
+                 SizeInBytes: (rects * 6 * stride as u64) as u32,
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 17605c81..b2a5495c 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -29,12 +29,13 @@
+ //! of its accesses come after the recording. The rectangle expansion
+ //! (`crate::draw`) reads its vertices at the submission: a streamed
+ //! buffer's only where a pipeline got no rectangle stage and its vertex
+-//! buffer is a piece (the pieces' line counts those reads). It reads a
+-//! piece's system copy with a copy that fails instead of faulting
+-//! (`crate::safecopy` `copy_known`): a page decommitted by then leaves the
+-//! rectangles zeroed and not drawn (counted in the pieces' line), and one
+-//! handed out again holds the next owner's bytes, as on the console. A
+-//! read-back's rows (`crate::host` `read_backs`) are written to the
++//! buffer is a piece (the pieces' line counts those reads). A deferred
++//! read holds the pieces lock from checking the recorded identity through
++//! copying the vertices. A released or reissued piece leaves the rectangles
++//! zeroed and counted, even if its old system copy is still readable.
++//! This deliberately suppresses stale geometry where the console could
++//! read the next owner's bytes after reuse.
++//! A read-back's rows (`crate::host` `read_backs`) are written to the
+ //! address of the title's buffer object, which for a streamed buffer is
+ //! its piece's and no memory at all (`crate::pieces`).
+ //!
+@@ -766,12 +767,12 @@ impl State {
+             ));
+             return None;
+         }
++        // Lock order: pager then pieces. Finish any deferred vertex copy
++        // and invalidate its identity before decommitting or reusing the block.
++        crate::pieces::released(address, PAGE << b.order);
+         self.blocks.remove(&page);
+         self.give(page, b.order as usize, b.committed);
+         self.counted = self.counted.saturating_sub(round64k(bytes));
+-        // The buffers whose memory lies in it have their pieces released, and the
+-        // ray-tracing structures named in it end.
+-        crate::pieces::released(address, PAGE << b.order);
+         crate::rt::released(address, PAGE << b.order);
+         Some(b)
+     }
+@@ -878,11 +879,11 @@ impl State {
+             ));
+             return FreedSlots::default();
+         }
++        // As in unblock, wait for the copy before publishing free slots.
++        // A page with live siblings is immediately reusable via set_small.
++        crate::pieces::released(address, n as usize * SLOT);
++        crate::rt::released(address, n as usize * SLOT);
+         s.used &= !mask;
+-        // The buffers whose memory lies in the slots have their pieces
+-        // released, and the ray-tracing structures named in them end.
+-        crate::pieces::released(address, (n as usize) << 12);
+-        crate::rt::released(address, (n as usize) << 12);
+         if s.used != 0 {
+             self.set_small(page, s);
+             return FreedSlots::single(s.gpu, longest_free(s.used).1);
+@@ -1638,6 +1639,55 @@ pub(crate) fn line(frames: f64) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn deferred_rect_read_loses_its_slot_on_partial_free_or_trim() {
++        use crate::pieces::test_support::{ADDRESS, PieceRange};
++        use crate::pieces::{Reader, readable_piece};
++
++        // Only existing slots may be handed out. A full budget rules out
++        // allocating another page even if the free-run index is broken.
++        static FULL: AtomicU64 = AtomicU64::new(PAGE as u64);
++        static COUNTERS: OnceLock<Title> = OnceLock::new();
++        extern "system" fn unlock(_: usize) {}
++        let t = Locked(COUNTERS.get_or_init(|| Title {
++            lock: 0,
++            lock_fn: 0,
++            unlock_fn: unlock as *const () as usize,
++            used: FULL.as_ptr() as usize,
++            budget: FULL.as_ptr() as usize,
++            starved: 0,
++            peak: 0,
++            categories: 0,
++        }));
++        let bytes = vec![0x11u8; 2 * PAGE];
++        let base = bytes.as_ptr() as usize;
++        let aligned = base.next_multiple_of(PAGE);
++        let range = PieceRange::new();
++        for trim_block in [false, true] {
++            let mut st = State::new(aligned, 1);
++            assert_eq!(st.buddy.take(0), Some(0));
++            st.counted = PAGE as u64;
++            let at = aligned + if trim_block { 15 * SLOT } else { SLOT };
++            range.place(&bytes[at - base..at - base + 48]);
++            let (from, piece) = readable_piece(ADDRESS, 48, Reader::Rects);
++            let piece = piece.expect("the slot has a piece");
++            assert_eq!(from as usize, at);
++            assert_eq!(piece.with_source(at, 48, || Some(())), Some(()));
++
++            if trim_block {
++                st.blocks.insert(0, Block { order: 0, kind: Kind::Cpu, committed: 1 });
++                trim(&mut st, &t, aligned, PAGE as u64, 15);
++            } else {
++                st.set_small(0, Small { gpu: false, used: 0b11 });
++                st.unslot(&t, at, 1, "test");
++            }
++            assert_eq!(st.small[&0].used & 1, 1, "the sibling slot stays live");
++            assert_eq!(st.slots(&t, 1, false), Some(at));
++            assert_eq!(piece.with_source(at, 48, || Some(())), None);
++            assert_eq!(st.counted, PAGE as u64);
++        }
++    }
++
+     fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
+         use windows_sys::Win32::System::Memory::{
+             MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+diff --git a/crates/larp-gpu/src/pieces.rs b/crates/larp-gpu/src/pieces.rs
+index 334c4634..4d73fd54 100644
+--- a/crates/larp-gpu/src/pieces.rs
++++ b/crates/larp-gpu/src/pieces.rs
+@@ -1031,19 +1031,48 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
+ /// where a program was declared to write the piece: its bytes on the card
+ /// are not the system copy's), else `at`.
+ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
++    readable_piece(at, len, reader).0
++}
++
++/// The identity behind a system address recorded for a later CPU read.
++#[derive(Clone, Copy)]
++pub(crate) struct PieceRead {
++    base: u64,
++    id: u64,
++}
++
++impl PieceRead {
++    /// Leases the recorded bytes for the copy only. The pager calls
++    /// [`released`] under its own lock before returning even a single slot.
++    /// The copy must not take the pager lock or wait for a mapping change.
++    pub(crate) fn with_source<T>(self, from: usize, len: usize, copy: impl FnOnce() -> Option<T>) -> Option<T> {
++        let g = state();
++        let p = g.as_ref()?.pieces.get(&self.base)?;
++        // The aligned GPU allocation can extend past the actual system copy.
++        if p.id != self.id || from.checked_sub(p.system)?.checked_add(len)? > p.used {
++            return None;
++        }
++        let result = copy();
++        drop(g);
++        result
++    }
++}
++
++/// Like [`readable`], also recording the piece identity in the same lookup.
++pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<PieceRead>) {
+     if !holds(at, len) {
+-        return at;
++        return (at, None);
+     }
+     let g = state();
+     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+         add(READ_NO_PIECE, 1);
+-        return at;
++        return (at, None);
+     };
+     add(READS + reader as usize, 1);
+     if p.written {
+         add(READS_WRITTEN + reader as usize, 1);
+     }
+-    p.system as u64 + (at - a)
++    (p.system as u64 + (at - a), Some(PieceRead { base: *a, id: p.id }))
+ }
+ 
+ /// [`readable`] for a piece no program was declared to write: None for
+@@ -1601,3 +1630,102 @@ pub(crate) fn report(frames: f64) {
+         }
+     }
+ }
++
++#[cfg(test)]
++pub(crate) mod test_support {
++    use super::*;
++
++    pub(crate) const ADDRESS: u64 = 1 << 46;
++    static LOCK: Mutex<()> = Mutex::new(());
++
++    /// A single piece address with real release indexing, without a GPU upload.
++    pub(crate) struct PieceRange {
++        _lock: std::sync::MutexGuard<'static, ()>,
++        #[cfg(feature = "diagnostics")]
++        gone: u64,
++    }
++
++    impl PieceRange {
++        pub(crate) fn new() -> Self {
++            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
++            assert_eq!(RANGE[1].load(Relaxed), 0);
++            assert!(state().is_none());
++            RANGE[0].store(ADDRESS, Relaxed);
++            RANGE[1].store(UNIT, Relaxed);
++            Self {
++                _lock: lock,
++                #[cfg(feature = "diagnostics")]
++                gone: FRAME[RECTS_GONE].load(Relaxed),
++            }
++        }
++
++        pub(crate) fn place(&self, bytes: &[u8]) {
++            assert!(!bytes.is_empty());
++            let len = (bytes.len() as u64).next_multiple_of(UNIT);
++            RANGE[1].store(len, Relaxed);
++            let system = bytes.as_ptr() as usize;
++            let mut g = state();
++            let s = g.get_or_insert_with(State::default);
++            s.next_id += 1;
++            let piece = Piece {
++                id: s.next_id,
++                slot: 0,
++                offset: 0,
++                len,
++                system,
++                used: bytes.len(),
++                object: 0,
++                bind: 0,
++                kind: Kind::Other,
++                written: false,
++                span: None,
++                #[cfg(feature = "diagnostics")]
++                bound: false,
++            };
++            assert!(s.pieces.insert(ADDRESS, piece).is_none());
++            for part in system / REACH..=(system + bytes.len() - 1) / REACH {
++                s.by_system.entry(part).or_default().push(ADDRESS);
++            }
++        }
++
++        #[cfg(feature = "diagnostics")]
++        pub(crate) fn gone(&self) -> u64 {
++            FRAME[RECTS_GONE].load(Relaxed) - self.gone
++        }
++    }
++
++    impl Drop for PieceRange {
++        fn drop(&mut self) {
++            RANGE[1].store(0, Relaxed);
++            RANGE[0].store(0, Relaxed);
++            *state() = None;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::test_support::{ADDRESS, PieceRange};
++    use super::*;
++
++    #[test]
++    fn deferred_rect_read_holds_release_lock_through_copy_and_rejects_padding() {
++        let bytes = [0x11; 64];
++        let range = PieceRange::new();
++        range.place(&bytes);
++        let (from, piece) = readable_piece(ADDRESS + 16, 48, Reader::Rects);
++        let piece = piece.expect("a live piece");
++        let from = from as usize;
++        let blocked = piece.with_source(from, 48, || {
++            // A concurrent release must not get past the identity check.
++            let probe = std::thread::spawn(|| {
++                matches!(STATE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
++            });
++            Some(probe.join().unwrap())
++        });
++        assert_eq!(blocked, Some(true));
++        assert_eq!(piece.with_source(from, 49, || Some(())), None);
++        released(from, 1);
++        assert_eq!(piece.with_source(from, 48, || Some(())), None);
++    }
++}

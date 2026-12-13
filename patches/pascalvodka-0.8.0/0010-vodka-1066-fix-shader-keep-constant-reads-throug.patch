@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 01:54:40 +0200
-Subject: [PATCH 10/35] vodka/1066: fix(shader): keep constant reads through a
+Subject: [PATCH 10/40] vodka/1066: fix(shader): keep constant reads through a
  heap slot inside the stride check when hoisting out of loops
 
 

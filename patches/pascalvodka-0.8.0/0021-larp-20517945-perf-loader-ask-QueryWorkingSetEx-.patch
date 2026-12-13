@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 02:01:34 +0200
-Subject: [PATCH 21/35] larp 20517945: perf(loader): ask QueryWorkingSetEx
+Subject: [PATCH 21/40] larp 20517945: perf(loader): ask QueryWorkingSetEx
  before VirtualQuery in writable_end (#4991)
 
 

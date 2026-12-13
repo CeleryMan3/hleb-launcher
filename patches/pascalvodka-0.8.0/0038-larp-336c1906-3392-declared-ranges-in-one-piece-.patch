@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 02:35:58 +0200
+Subject: [PATCH 38/40] larp 336c1906 (#3392): declared ranges in one piece of
+ a card copy are compared once
+
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 5b33f773..4f717806 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4228,7 +4228,7 @@ struct CardRange {
+     /// As declared (title addresses), for the statistics.
+     declared: (usize, usize),
+     span: crate::shadow::CardSpan,
+-    /// Its first piece's dword in the compare's results.
++    /// Its first piece's dword in the compare's results; unused when `compared` is false.
+     at: u32,
+     /// Whether the card compares it; else every piece is fetched.
+     compared: bool,
+@@ -4256,6 +4256,90 @@ struct CardPlan {
+     inflight_landed: u32,
+ }
+ 
++/// One compare (and optional in-flight fetch) for consecutive pieces of one buffer.
++struct PieceRun {
++    owner: usize,
++    skew: u32,
++    first: u32,
++    pieces: u32,
++    at: u32,
++}
++
++#[cfg(test)]
++#[path = "host/compare_landing_tests.rs"]
++mod compare_landing_tests;
++
++fn plan_pieces(
++    runs: &mut Vec<PieceRun>,
++    floor: usize,
++    owner: usize,
++    skew: u32,
++    first: u32,
++    pieces: u32,
++    next: &mut u32,
++    capacity: u64,
++) -> Option<u32> {
++    let end = first + pieces;
++    if runs.len() > floor
++        && let Some(last) = runs.last_mut()
++        && last.skew == skew
++        && first <= last.first + last.pieces
++    {
++        let extra = end.saturating_sub(last.first + last.pieces);
++        if u64::from(*next) + u64::from(extra) > capacity {
++            return None;
++        }
++        last.pieces += extra;
++        *next += extra;
++        return Some(last.at + (first - last.first));
++    }
++    if u64::from(*next) + u64::from(pieces) > capacity {
++        return None;
++    }
++    let at = *next;
++    runs.push(PieceRun {
++        owner,
++        skew,
++        first,
++        pieces,
++        at,
++    });
++    *next += pieces;
++    Some(at)
++}
++
++#[cfg(test)]
++#[test]
++fn disjoint_declarations_share_flags_only_for_the_same_buffers_pieces() {
++    let mut runs = Vec::new();
++    let mut next = 7;
++    assert_eq!(plan_pieces(&mut runs, 0, 0, 0, 1, 2, &mut next, 12), Some(7));
++    assert_eq!(plan_pieces(&mut runs, 0, 1, 0, 2, 2, &mut next, 12), Some(8));
++    assert_eq!(plan_pieces(&mut runs, 0, 2, 0, 6, 1, &mut next, 12), Some(10));
++    assert_eq!(plan_pieces(&mut runs, 2, 3, 0, 6, 1, &mut next, 12), Some(11));
++    assert_eq!(plan_pieces(&mut runs, 2, 4, 0, 6, 2, &mut next, 12), None);
++    assert_eq!(plan_pieces(&mut runs, 2, 5, 0, 6, 1, &mut next, 12), Some(11));
++    assert_eq!(next, 12);
++    assert_eq!(
++        runs.iter()
++            .map(|r| (r.owner, r.first, r.pieces))
++            .collect::<Vec<_>>(),
++        [(0, 1, 3), (2, 6, 1), (3, 6, 1)]
++    );
++}
++
++#[cfg(test)]
++#[test]
++fn different_skews_never_share_compare_flags() {
++    for first in [1, 2] { // overlapping and adjacent pieces
++        let mut runs = Vec::new();
++        let mut next = 0;
++        assert_eq!(plan_pieces(&mut runs, 0, 0, 4, 1, 1, &mut next, 2), Some(0));
++        assert_eq!(plan_pieces(&mut runs, 0, 1, 12, first, 1, &mut next, 2), Some(1));
++        assert_eq!(runs.iter().map(|r| (r.owner, r.skew)).collect::<Vec<_>>(), [(0, 4), (1, 12)]);
++    }
++}
++
+ /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
+ /// steps' counts (`crate::safecopy::steps_line`).
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+@@ -9388,28 +9472,28 @@ impl Host {
+         // Each byte once, as the copy-back joins the declared ranges. The
+         // results go behind those of plans still in the air.
+         let mut at = work.taken;
++        let mut compares = Vec::new();
+         for (shadow, mut ranges) in declared {
+             join_ranges(&mut ranges, []);
++            let floor = compares.len();
+             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+             for (from, to) in ranges {
+                 let Some(span) = shadow.card_span(from, to) else {
+                     continue;
+                 };
+-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
++                let result = twin.then(|| plan_pieces(&mut compares, floor, plan.ranges.len(),
++                    span.skew, span.first, span.pieces, &mut at, work.differs.2 / 4)).flatten();
+                 plan.ranges.push(CardRange {
+                     shadow: shadow.clone(),
+                     declared: (from, to),
+                     span,
+-                    at,
+-                    compared,
++                    at: result.unwrap_or(0),
++                    compared: result.is_some(),
+                 });
+-                if compared {
+-                    at += span.pieces;
+-                }
+             }
+         }
+         work.taken = at;
+-        if plan.ranges.iter().any(|r| r.compared) {
++        if !compares.is_empty() {
+             let check = new_tail_list_if_needed(tail.is_some(), || {
+                 work.check.pop().or_else(|| self.own_pair()).unwrap_or_else(|| {
+                     fail(format_args!("no host list for the compare of host copies in the card's memory"))
+@@ -9445,16 +9529,17 @@ impl Host {
+                     list.SetComputeRootSignature(&work.root);
+                     list.SetPipelineState(&work.pso);
+                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+-                    for r in plan.ranges.iter().filter(|r| r.compared) {
++                    for run in &compares {
++                        let r = &plan.ranges[run.owner];
+                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                             continue;
+                         };
+                         let store = flown;
+-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
++                        let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
+                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+-                        list.Dispatch(r.span.pieces, 1, 1);
++                        list.Dispatch(run.pieces, 1, 1);
+                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                     }
+                     // The fetch inside the flight (`inflight_fetch`): behind
+@@ -9477,14 +9562,15 @@ impl Host {
+                         list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
+                         list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                         let mut every = true;
+-                        for r in plan.ranges.iter().filter(|r| r.compared) {
++                        for run in &compares {
++                            let r = &plan.ranges[run.owner];
+                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                                 every = false;
+                                 continue;
+                             };
+-                            let groups = r.span.pieces.clamp(1, 65535);
++                            let groups = run.pieces.clamp(1, 65535);
+                             let constants =
+-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
++                                [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
+                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                             list.Dispatch(groups, 1, 1);
+diff --git a/crates/larp-gpu/src/host/compare_landing_tests.rs b/crates/larp-gpu/src/host/compare_landing_tests.rs
+new file mode 100644
+index 00000000..8e37c36a
+--- /dev/null
++++ b/crates/larp-gpu/src/host/compare_landing_tests.rs
+@@ -0,0 +1,150 @@
++use super::*;
++
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++
++// Own the bytes until after unregister, including early returns and unwinding.
++struct Registered {
++    storage: Vec<u8>,
++    start: usize,
++}
++
++impl Drop for Registered {
++    fn drop(&mut self) {
++        crate::shadow::unregister(self.start, self.start as u64);
++    }
++}
++
++const SIZE: usize = 1 << 20;
++
++fn mirrored() -> Option<(&'static Host, Registered, std::sync::Arc<crate::shadow::Shadow>)> {
++    let Some(host) = host() else {
++        eprintln!("skipping compare: no usable D3D12 device");
++        return None;
++    };
++    let mut storage = vec![0u8; SIZE + 65536];
++    let start = (storage.as_mut_ptr() as usize).next_multiple_of(65536);
++    crate::shadow::register(start, start as u64, SIZE as u64);
++    let registered = Registered { storage, start };
++    let Some(shadow) = crate::shadow::found(start as u64, SIZE as u64).map(|found| found.shared()) else {
++        eprintln!("skipping compare: no shadow available");
++        return None;
++    };
++    if !shadow.carded() {
++        eprintln!("skipping compare: GPU-local mirroring unavailable");
++        return None;
++    }
++    Some((host, registered, shadow))
++}
++
++fn executor(host: &Host) -> impl Fn(&ID3D12GraphicsCommandList, u64) + '_ {
++    // SAFETY: create a private fence and an unnamed auto-reset event on the live device.
++    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
++    // SAFETY: transfer the new event's only handle to the closure's owner.
++    let event = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None).unwrap().0) };
++    move |list, value| {
++        let handle = HANDLE(event.as_raw_handle());
++        // SAFETY: the closure owns the event through the wait. Arm it before
++        // submitting so registration cannot fail with a list in flight.
++        unsafe { fence.SetEventOnCompletion(value, handle) }.unwrap();
++        host.run_own(list, &fence, value).unwrap();
++        wait_card(handle, "the mirrored compare test");
++    }
++}
++
++#[test]
++#[ignore = "requires a D3D12 device and GPU-local mirrored buffers"]
++fn disjoint_writes_in_one_piece_land_without_widening() {
++    let Some((host, registered, shadow)) = mirrored() else { return };
++    let start = registered.start;
++    let (upload, mapped) = host.upload_buffer(Pool::Copies, SIZE as u64).unwrap();
++    let execute = executor(host);
++    let clear = host.new_list().unwrap();
++    // SAFETY: the mapped upload covers SIZE bytes. The list and both resources
++    // live until execute waits for completion before any reuse.
++    unsafe {
++        std::ptr::write_bytes(mapped, 0, SIZE);
++        clear
++            .list
++            .CopyBufferRegion(&shadow.buffer, 0, &upload, 0, SIZE as u64);
++        clear.list.Close().unwrap();
++    }
++    execute(&clear.list, 1);
++    let declarations = [(
++        shadow.clone(),
++        vec![(start + 64, start + 65), (start + 4096, start + 4097)],
++    )];
++    let plan = host
++        .card_before(&declarations, true, None, None)
++        .expect("card comparison");
++    let writes = host.new_list().unwrap();
++    // SAFETY: the clear completed; every write and copy is within the mapped upload.
++    unsafe {
++        mapped.add(64).write(0xa1);
++        mapped.add(2048).write(0xcc);
++        mapped.add(4096).write(0xb2);
++        writes
++            .list
++            .CopyBufferRegion(&shadow.buffer, 0, &upload, 0, 65536);
++        writes.list.Close().unwrap();
++    }
++    execute(&writes.list, 2);
++    execute(&plan.check.as_ref().unwrap().cast().unwrap(), 3);
++    host.relay_card_back(&[&plan], &mut None);
++    host.card_done(plan);
++    let storage = &registered.storage;
++    let offset = start - storage.as_ptr() as usize;
++    let title = &storage[offset..offset + SIZE];
++    assert_eq!((title[64], title[4096]), (0xa1, 0xb2));
++    assert_eq!(title[2048], 0, "undeclared GPU write must not land");
++    assert_eq!(title.iter().filter(|&&byte| byte != 0).count(), 2);
++}
++
++#[test]
++#[ignore = "requires a D3D12 device and GPU-local mirrored buffers"]
++fn profile_disjoint_compare_cost() {
++    let Some((host, registered, shadow)) = mirrored() else { return };
++    let start = registered.start;
++    let (upload, mapped) = host.upload_buffer(Pool::Copies, SIZE as u64).unwrap();
++    let execute = executor(host);
++    let clear = host.new_list().unwrap();
++    // SAFETY: the mapped upload covers SIZE bytes. The list and both resources
++    // live until execute waits for completion before any reuse.
++    unsafe {
++        std::ptr::write_bytes(mapped, 0, SIZE);
++        clear
++            .list
++            .CopyBufferRegion(&shadow.buffer, 0, &upload, 0, SIZE as u64);
++        clear.list.Close().unwrap();
++    }
++    execute(&clear.list, 1);
++
++    let mut value = 1;
++
++    for stride in [65536, 256] {
++        let ranges: Vec<_> = (0..SIZE)
++            .step_by(stride)
++            .map(|offset| (start + offset, start + offset + 1))
++            .collect();
++        let declarations = [(shadow.clone(), ranges)];
++        let mut times = Vec::new();
++        for round in 0..11 {
++            let began = std::time::Instant::now();
++            let count = CARD_PASSES[2].load(Ordering::Relaxed);
++            let plan = host.card_before(&declarations, true, None, None).unwrap();
++            let dispatches = CARD_PASSES[2].load(Ordering::Relaxed) - count;
++            value += 1;
++            execute(&plan.check.as_ref().unwrap().cast().unwrap(), value);
++            host.relay_card_back(&[&plan], &mut None);
++            host.card_done(plan);
++            if round > 1 {
++                times.push((began.elapsed().as_micros(), dispatches));
++            }
++        }
++        times.sort_unstable();
++        eprintln!(
++            "COMPARE ranges={} gpu_dispatches={} median_us={} trials={times:?}",
++            declarations[0].1.len(),
++            times[times.len() / 2].1, times[times.len() / 2].0
++        );
++    }
++}
