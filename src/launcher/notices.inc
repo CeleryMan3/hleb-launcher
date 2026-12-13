@@ -60,6 +60,13 @@
                             L"Le vôtre est le {}. Sur une carte GTX 10, un joueur avait des plantages fréquents avec un pilote 560 et aucun avec le 582.78. Installez le 582.78 ou plus récent."), version),
                      {}, { T(L"Get the driver", L"Obtenir le pilote"), T(L"Play anyway", L"Jouer quand même") } };
         }
+        Notice DriverCacheFull()   // Linux only (DriverCacheAllowsStart)
+        {
+            return { T(L"The shader cache is full", L"Le cache des shaders est plein"),
+                     T(L"NVIDIA's Linux driver can't find anything it saved past 4 GB, so the game prepares the same shaders at every start. Delete that cache and the next start is long once, then short again.",
+                       L"Le pilote Linux de NVIDIA ne retrouve rien de ce qu'il enregistre au-delà de 4 Go : le jeu prépare les mêmes shaders à chaque lancement. Supprimez ce cache : le prochain lancement sera long une fois, puis de nouveau court."),
+                     {}, { T(L"Delete the cache", L"Supprimer le cache"), NotNowText() } };
+        }
         Notice ShaderMemory()
         {
             return { T(L"Prevent a known crash", L"Éviter un plantage connu"),
@@ -205,6 +212,7 @@
                 { L"incomplete", EmulatorIncomplete(L"PascalVODKA 0.7.8", L"tools\\meshemu-conv.exe\ntools\\dxcompiler.dll\nD3D12\\D3D12Core.dll\nmeshemu\\skip.txt\nshader-replace", true) },
                 { L"old-driver", OldDriver(L"560.94") },
                 { L"shader-memory", ShaderMemory() },
+                { L"driver-cache-full", DriverCacheFull() },
                 { L"game-not-found", GameNotFound() },
                 { L"game-moved", GameMoved() },
                 { L"wrong-folder", WrongFolder() },

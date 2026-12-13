@@ -30,7 +30,7 @@ namespace debugview
     bool g_dirty = false;
     bool g_hidden = false;     // F9
     bool g_f9Down = false;
-    bool g_keysHere = false;   // the keyboard's raw input comes to this window, not to the loading cover
+    bool g_keysHere = false;   // the keyboard's raw input comes to this window
     HFONT g_mono = nullptr, g_head = nullptr;
 
     Level LevelOf(const std::string& s)
@@ -240,8 +240,6 @@ namespace debugview
             ShowWindow(g_window, SW_HIDE);
     }
 
-    void KeysLeft() { g_keysHere = false; }
-
     // F9 with the game in front: the window goes, or comes back. The game gets the key too (the emulator's own
     // panel). Called with each key of raw input, whichever window of Hleb has it.
     void Key(const RAWKEYBOARD& k)
@@ -319,8 +317,7 @@ namespace debugview
         }
         if (!g_window)
             return;
-        // One window of a program gets the keyboard's raw input: the loading cover takes it while it says "Play"
-        // (and passes the key on); once the cover is gone, it is taken back.
+        // F9 is seen through the keyboard's raw input.
         if (!g_keysHere)
         {
             const RAWINPUTDEVICE rid{ 0x01, 0x06, RIDEV_INPUTSINK, g_window };

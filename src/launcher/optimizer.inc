@@ -452,6 +452,65 @@
         return false;
     }
 
+    // NVIDIA's Linux driver keeps its compiled shaders in one file a program, with 32-bit places in the index: what it
+    // writes past 4 GB is never found again and is compiled, and written once more, at every start (larpcity/larp
+    // #1841). Windows' driver has another cache. The files past the limit: GLCache/<..>/<..>/<name>.bin and .toc.
+    std::vector<fs::path> DriverCachesPast4GB()
+    {
+        std::vector<fs::path> full;
+        if (!OnWine())
+            return full;
+        auto env = [](const wchar_t* name) {
+            wchar_t text[1024];
+            const DWORD n = GetEnvironmentVariableW(name, text, 1024);
+            return n && n < 1024 ? std::wstring(text) : std::wstring();
+        };
+        std::wstring root = env(L"__GL_SHADER_DISK_CACHE_PATH");
+        if (root.empty())
+            if (const std::wstring cache = env(L"XDG_CACHE_HOME"); !cache.empty())
+                root = cache + L"/nvidia";
+        if (!root.empty())
+            root = L"Z:" + root;
+        else if (std::wstring home = env(L"WINEHOMEDIR"); !home.empty())   // \??\unix\home\name, or \??\Z:\home\name
+        {
+            for (const std::wstring& prefix : { std::wstring(L"\\??\\unix"), std::wstring(L"\\??\\Z:") })
+                if (home.rfind(prefix, 0) == 0)
+                    home = L"Z:" + home.substr(prefix.size());
+            root = home + L"/.cache/nvidia";
+        }
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(fs::path(root) / L"GLCache", fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
+        {
+            std::error_code no;
+            if (it->path().extension() == L".bin" && it->is_regular_file(no) && it->file_size(no) >= (4ull << 30) && !no)
+                full.push_back(it->path());
+        }
+        return full;
+    }
+    // Asked once a run of Hleb, before a start. False: the player went back instead of answering.
+    bool DriverCacheAllowsStart()
+    {
+        static bool asked = false;
+        if (asked)
+            return true;
+        const std::vector<fs::path> full = DriverCachesPast4GB();
+        if (full.empty())
+            return true;
+        asked = true;
+        for (const fs::path& f : full)
+            LayerLog(L"NVIDIA's shader cache is past 4 GB, what it adds is lost: " + f.wstring());
+        if (const int answer = Ask(notices::DriverCacheFull()); answer != 0)
+            return answer > 0;
+        for (const fs::path& f : full)
+        {
+            std::error_code ec;
+            fs::remove(fs::path(f).replace_extension(L".toc"), ec);
+            fs::remove(f, ec);
+            LayerLog(L"shader cache deleted: " + f.wstring());
+        }
+        return true;
+    }
+
     // Before a start: learn from the last session, then the console mode and frame-rate cap the launcher
     // passes itself (g_seriesS, g_rate: options.ini and the command line).
     void AutoBeforeLaunch()

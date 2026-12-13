@@ -684,31 +684,6 @@ namespace
         return Pad::Keyboard;
     }
 
-    // Any button of a Sony pad held in one HID report (DualShock 4 / DualSense, USB or
-    // Bluetooth): the face buttons (high nibble of the first button byte) and the next byte.
-    bool SonyAnyButton(const BYTE* r, DWORD n, DWORD product)
-    {
-        if (n < 12)
-            return false;
-        const bool dualSense = product == 0x0CE6 || product == 0x0DF2;
-        std::size_t at = 0;
-        if (r[0] == 0x01)
-            at = dualSense ? 8 : 5;     // USB
-        else if (r[0] == 0x31)
-            at = 9;                     // DualSense Bluetooth
-        else if (r[0] == 0x11)
-            at = 7;                     // DualShock 4 Bluetooth
-        return at && at + 1 < n && ((r[at] & 0xF0) != 0 || r[at + 1] != 0);
-    }
-
-    DWORD HidProduct(HANDLE device)
-    {
-        RID_DEVICE_INFO info{};
-        info.cbSize = sizeof(info);
-        UINT size = sizeof(info);
-        return GetRawInputDeviceInfoW(device, RIDI_DEVICEINFO, &info, &size) != static_cast<UINT>(-1) && info.dwType == RIM_TYPEHID ? info.hid.dwProductId : 0;
-    }
-
     // Glyph of the "confirm" (ok) or "back" input of the current pad; returns its width.
     // Hleb: the keys or buttons shown are those of what was used last, not of what is plugged in (a pad that
     // only sits there showed A and B to someone on the keyboard).
@@ -1563,6 +1538,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             g_status = T(L"Install the NVIDIA driver, then press Play.", L"Installez le pilote NVIDIA, puis appuyez sur Jouer.");
             return false;
         }
+        if (!DriverCacheAllowsStart())
+            return false;
         comparing::PutBack();   // before anything reads settings.ini
         if (g_auto)
             AutoBeforeLaunch();   // learn from the last session, then mode and cap (before options.ini)
@@ -1640,6 +1617,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             if (vodka)
                 vars.push_back(L"LARP_OVERLAY_THEME=bg=#15110e;ok=#15110e;accent=#e8ab67");
         }
+        // One count while loading: the cover's (and the game window's title). Not the runner's own bar as well.
+        if (vodka)
+            vars.push_back(L"LARP_HIDE_PIPELINE_BANNER=1");
         if (!g_mods)
             vars.push_back(P + L"NO_MODS=1");
         // Logs off: only errors are even formatted (a little less work per frame).
@@ -1719,7 +1699,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         return true;
     }
 
-    // --- Cover while the pipelines load, then "Play" ---------------------------------
+    // --- Cover while the pipelines load ---------------------------------
     struct Splash
     {
         HWND hwnd = nullptr;
@@ -1729,10 +1709,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         std::uint64_t lastCompileLine = 0, start = 0;
         std::uintmax_t logRead = 0;
         int alpha = 255;
-        bool fading = false, ready = false, preview = false;
+        bool fading = false, preview = false;
         bool cacheStarted = false, cacheDone = false;
-        bool padWasDown = true, crossDown = false;
-        bool titled = false;
+        std::wstring title;                 // what the game window was last named
         double progress = -1.0;        // real share of pipelines made never goes back; < 0 unknown
         double shownProgress = 0.0;    // what the bar shows, easing toward progress
         long long left = -1, most = 0;      // pipelines still to make, from the runner's frame-rate line (-1: it says none)
@@ -1846,6 +1825,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         return now - g_splash.turnedAt > (g_splash.turningNow ? 120000u : 3000u);
     }
 
+    void DrawCover(HDC mem, const RECT& c);
     void PaintSplash(HWND hwnd)
     {
         PAINTSTRUCT ps;
@@ -1863,6 +1843,18 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         ScaleDc(mem, scale);
         c.right = static_cast<LONG>(c.right / scale);
         c.bottom = static_cast<LONG>(c.bottom / scale);
+        DrawCover(mem, c);
+        if (scale != 1)
+            ModifyWorldTransform(mem, nullptr, MWT_IDENTITY);
+        BitBlt(dc, 0, 0, fullW, fullH, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+    }
+    // The cover's picture and stages (g_splash), on a ground already filled.
+    void DrawCover(HDC mem, const RECT& c)
+    {
         if (g_loafBig)
         {
             const int w = 480, h = g_loafBig.h * w / g_loafBig.w;
@@ -1870,7 +1862,6 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             DrawAlpha(mem, RECT{ x, y, x + w, y + h }, g_loafBig);
         }
         const int cy = c.bottom - 60;
-        if (!g_splash.ready)
         {
             // Bottom left: a small spinning pink arc and the message.
             const int cx = 68, rad = 11;
@@ -1883,20 +1874,34 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             SelectObject(mem, oldPen);
             DeleteObject(pen);
             SelectObject(mem, g_font.normal);
-            // Two jobs, each with its own count: the pipelines, then what is still to translate for the card.
+            // Each stage with its own state and count, the one being worked on beside the spinning arc.
             const bool pipelinesDone = g_splash.cacheDone || g_splash.noneLeft >= 2;
-            const bool turning = pipelinesDone && g_splash.turningNow && g_splash.turning > 0;
-            std::wstring message = T(L"Compiling shaders, please wait. This may take a while.", L"Compilation des shaders, veuillez patienter. Cela peut prendre un moment.");
-            if (turning)
-                message = std::wstring(T(L"Translating shaders for your graphics card. Left:", L"Conversion des shaders pour votre carte graphique. Restants :")) + L" " + std::to_wstring(g_splash.turning);
-            else if (g_splash.left > 20)
-                message += L" (" + std::to_wstring(g_splash.left) + L")";
-            ShadowText(mem, message,
-                       RECT{ cx + rad + 14, cy - 15, c.right - 460, cy + 15 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            // Bottom right: the real share of pipelines made and its percentage.
+            const bool turning = g_splash.turningNow && g_splash.turning > 0;
+            const bool converts = !ConverterDir().empty();
+            const bool translated = !converts || (pipelinesDone && !g_splash.turningNow);
+            const std::wstring waiting = T(L"waiting", L"en attente"), done = T(L"done", L"terminé"), left = T(L"left", L"restants");
+            auto counted = [&](long long n) { return std::to_wstring(n) + L" " + left; };
+            struct Stage { std::wstring name, state; bool now, over; };
+            std::vector<Stage> stages;
+            stages.push_back({ T(L"Compiling shaders", L"Compilation des shaders"),
+                               pipelinesDone ? done : g_splash.left > 0 ? counted(g_splash.left) : L"...", !pipelinesDone, pipelinesDone });
+            if (converts)
+                stages.push_back({ T(L"Translating shaders for your graphics card", L"Conversion des shaders pour votre carte graphique"),
+                                   translated ? done : turning ? counted(g_splash.turning) : pipelinesDone ? L"..." : waiting,
+                                   pipelinesDone && !translated, translated });
+            stages.push_back({ T(L"Starting the game", L"Démarrage du jeu"), pipelinesDone && translated ? L"..." : waiting, pipelinesDone && translated, false });
+            int y = cy - 30 * static_cast<int>(stages.size() - 1);
+            for (const Stage& st : stages)
+            {
+                SelectObject(mem, st.now ? g_font.bold : g_font.normal);
+                ShadowText(mem, st.name + L":  " + st.state, RECT{ cx + rad + 14, y - 15, c.right - 460, y + 15 },
+                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                y += 30;
+            }
+            // Bottom right: the share of the stage being worked on, from its own count.
             if (g_splash.progress >= 0.0)
             {
-                const double p = turning ? std::clamp(1.0 - static_cast<double>(g_splash.turning) / static_cast<double>(std::max(1LL, g_splash.turningOf)), 0.0, 1.0)
+                const double p = pipelinesDone && turning ? std::clamp(1.0 - static_cast<double>(g_splash.turning) / static_cast<double>(std::max(1LL, g_splash.turningOf)), 0.0, 1.0)
                                          : std::clamp(g_splash.cacheDone ? 1.0 : g_splash.shownProgress, 0.0, 1.0);
                 const RECT bar{ c.right - 70 - 360, cy - 4, c.right - 70, cy + 4 };
                 const int w = static_cast<int>((bar.right - bar.left) * p);
@@ -1908,68 +1913,22 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                            DT_RIGHT | DT_BOTTOM | DT_SINGLELINE);
             }
         }
-        else
-        {
-            // Bottom right, where the game shows its own prompt: "PLAY" and the key.
-            const std::wstring play = T(L"PLAY", L"JOUER");
-            const int glyphW = DrawGlyph(mem, 0, 0, true, false);
-            const int textW = TextWidth(mem, g_font.play, play);
-            const int x = c.right - 70 - glyphW - 16 - textW;
-            SelectObject(mem, g_font.play);
-            ShadowText(mem, play, RECT{ x, cy - 24, x + textW + 4, cy + 24 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(mem, g_font.glyph);
-            DrawGlyph(mem, x + textW + 16, cy, true);
-        }
-        if (scale != 1)
-            ModifyWorldTransform(mem, nullptr, MWT_IDENTITY);
-        BitBlt(dc, 0, 0, fullW, fullH, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-        DeleteDC(mem);
-        EndPaint(hwnd, &ps);
     }
 
-    // A key or mouse button pressed while the cover says "Play" (the game has the focus):
-    // seen through raw input sent to the cover window (RIDEV_INPUTSINK), only as "something
-    // was pressed", never which key. No keyboard hook, no key state polling.
-    bool g_inputPressed = false;
-
-    // From "Play" on: the cover is told when a key or mouse button goes down (raw input).
-    void WatchInput(HWND hwnd)
+    std::wstring SplashTitle()
     {
-        RAWINPUTDEVICE rid[2] = { { 0x01, 0x06, RIDEV_INPUTSINK, hwnd },     // keyboard
-                                  { 0x01, 0x02, RIDEV_INPUTSINK, hwnd } };   // mouse
-        RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE));
-    }
-
-    // Any key, any pad button (Xbox through XInput, PlayStation through raw input) or a
-    // mouse click since the cover said "Play".
-    bool ConfirmPressed()
-    {
-        const bool keys = g_inputPressed;
-        g_inputPressed = false;
-        bool pad = g_splash.crossDown;
-        constexpr WORD buttons = XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y | XINPUT_GAMEPAD_START;
-        for (DWORD i = 0; i < XUSER_MAX_COUNT && !pad; ++i)
-        {
-            XINPUT_STATE s{};
-            if (XInputGetState(i, &s) == ERROR_SUCCESS && (s.Gamepad.wButtons & buttons))
-                pad = true;
-        }
-        const bool pressed = keys || (pad && !g_splash.padWasDown);
-        g_splash.padWasDown = pad;
-        return pressed;
+        const std::wstring left = L" " + std::wstring(T(L"left", L"restants"));
+        if (!g_splash.cacheDone && g_splash.noneLeft < 2 && g_splash.left > 0)
+            return L"Hleb - " + std::wstring(T(L"Compiling shaders", L"Compilation des shaders")) + L": " + std::to_wstring(g_splash.left) + left;
+        if (g_splash.turningNow && g_splash.turning > 0)
+            return L"Hleb - " + std::wstring(T(L"Translating shaders for your graphics card", L"Conversion des shaders pour votre carte graphique")) + L": " + std::to_wstring(g_splash.turning) + left;
+        return L"Hleb";
     }
 
     void SplashTick(HWND hwnd)
     {
         g_splash.angle = std::fmod(g_splash.angle + 12.0, 360.0);
-        if (g_splash.preview)
-        {
-            if (ConfirmPressed())
-                g_splash.fading = true;
-        }
-        else
+        if (!g_splash.preview)
         {
             if (!g_splash.game)
                 if (const DWORD pid = FindGamePid())
@@ -1986,31 +1945,35 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             }
             ReadPlayLog();
             HWND game = g_splash.gamePid ? GameWindow(g_splash.gamePid) : nullptr;
-            if (game && !g_splash.titled)
+            // The game window's title carries the count: the cover is hidden while another program is in front.
+            if (const std::wstring title = SplashTitle(); game && title != g_splash.title)
             {
                 DWORD_PTR r = 0;
-                SendMessageTimeoutW(game, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Hleb"), SMTO_ABORTIFHUNG, 200, &r);
-                g_splash.titled = true;
+                SendMessageTimeoutW(game, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title.c_str()), SMTO_ABORTIFHUNG, 200, &r);
+                g_splash.title = title;
             }
             const std::uint64_t since = GetTickCount64() - (g_splash.lastCompileLine ? g_splash.lastCompileLine : g_splash.start);
             // A runner that counts them: until none is left (two lines in a row; the first may come before the
             // game has asked for any). The game takes no key before that either.
             ReadConverter(GetTickCount64());
-            const bool done = (g_splash.cacheDone || g_splash.noneLeft >= 2 || (g_splash.left < 0 && !g_splash.cacheStarted && since > 8000)) &&
+            const bool done = (g_splash.cacheDone || g_splash.noneLeft >= 2 || (g_splash.left < 0 && !g_splash.cacheStarted && since > (ConverterDir().empty() ? 8000u : 60000u))) &&   // PascalVODKA counts them, its first count can come later than 8 s
                               ConverterDone(GetTickCount64());
             if (g_splash.progress >= 0.0)
                 g_splash.shownProgress += (g_splash.progress - g_splash.shownProgress) * 0.25;   // smooth, never back
             const std::uint64_t now = GetTickCount64();
-            if (!g_splash.ready && !g_splash.autoConfirmAt && game && done)
+            if (!g_splash.autoConfirmAt && game && done)
             {
                 // Pipelines done: the game's profile screen ("PLAYER") is passed by itself, with
                 // the confirm key (Enter) a moment later, while the cover still hides it.
                 SetForegroundWindow(game);
                 g_splash.autoConfirmAt = now + 1500;
             }
-            else if (g_splash.autoConfirmAt && !g_splash.ready && !g_splash.autoConfirmed && now >= g_splash.autoConfirmAt)
+            else if (g_splash.autoConfirmAt && !g_splash.autoConfirmed && now >= g_splash.autoConfirmAt)
             {
-                if (GetForegroundWindow() == game)
+                DWORD frontPid = 0;
+                const HWND front = GetForegroundWindow();
+                GetWindowThreadProcessId(front, &frontPid);
+                if (front == game)
                 {
                     INPUT keys[2] = {};
                     keys[0].type = keys[1].type = INPUT_KEYBOARD;
@@ -2020,21 +1983,18 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                     g_splash.autoConfirmed = true;
                     g_splash.autoConfirmAt = now + 1200;   // then the cover fades
                 }
-                else
+                else if (!front || frontPid == GetCurrentProcessId() || frontPid == g_splash.gamePid)
                 {
-                    // The game does not have the focus (another window took it): the cover says
-                    // "Play" with the player's key instead, and the player's own press goes on.
-                    g_splash.ready = true;
-                    g_pad = ShownPad();
-                    ConfirmPressed();   // a key already down does not count
-                    WatchInput(hwnd);
-                    g_inputPressed = false;
+                    // Nobody is doing anything else: the game is brought to the front again. After 10 s of
+                    // that the cover goes, and the game's own screen asks for its key.
                     SetForegroundWindow(game);
+                    if (now - g_splash.autoConfirmAt > 10000)
+                        g_splash.fading = true;
                 }
+                // Another program is in front: the cover is hidden meanwhile (below) and this goes on when the
+                // player comes back to the game. Play is pressed once, in Hleb.
             }
             else if (g_splash.autoConfirmed && now >= g_splash.autoConfirmAt)
-                g_splash.fading = true;
-            else if (g_splash.ready && ConfirmPressed())
                 g_splash.fading = true;
             if (!g_splash.fading)
             {
@@ -2125,9 +2085,6 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         return out ? music : fs::path();
     }
 
-    // debug_overlay.inc: its log window's F9 (the cover may have the keyboard's raw input).
-    namespace debugview { void Key(const RAWKEYBOARD& k); void KeysLeft(); }
-
     LRESULT CALLBACK SplashProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         switch (msg)
@@ -2140,33 +2097,18 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         case WM_TIMER:
             SplashTick(hwnd);
             return 0;
-        case WM_INPUT:
-        {
-            // A PlayStation pad's Cross (the game reads the pad itself; this only watches it).
-            UINT size = 0;
-            GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
-            std::vector<BYTE> buffer(size);
-            if (size && GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buffer.data(), &size, sizeof(RAWINPUTHEADER)) == size)
-            {
-                const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer.data());
-                if (raw->header.dwType == RIM_TYPEKEYBOARD)
-                    debugview::Key(raw->data.keyboard);
-                if (raw->header.dwType == RIM_TYPEKEYBOARD && !(raw->data.keyboard.Flags & RI_KEY_BREAK))
-                    g_inputPressed = g_splash.ready;   // a key went down (which one is not kept)
-                else if (raw->header.dwType == RIM_TYPEMOUSE &&
-                         (raw->data.mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN)))
-                    g_inputPressed = g_splash.ready;
-                else if (raw->header.dwType == RIM_TYPEHID && IsSony(raw->header.hDevice) && raw->data.hid.dwCount)
-                    g_splash.crossDown = SonyAnyButton(raw->data.hid.bRawData, raw->data.hid.dwSizeHid, HidProduct(raw->header.hDevice));
-            }
-            return DefWindowProcW(hwnd, msg, wp, lp);
-        }
         case WM_DESTROY:
         {
-            debugview::KeysLeft();
             KillTimer(hwnd, kSplashTimer);
             if (!g_splash.preview)
+            {
                 HoldConverterBack(true);   // the game is played from here on
+                if (HWND game = g_splash.gamePid && g_splash.title != L"Hleb" ? GameWindow(g_splash.gamePid) : nullptr)
+                {
+                    DWORD_PTR r = 0;
+                    SendMessageTimeoutW(game, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Hleb"), SMTO_ABORTIFHUNG, 200, &r);
+                }
+            }
             mciSendStringW(L"close hlebmusic", nullptr, 0, nullptr);
             std::error_code ec;
             fs::remove(MusicFile(), ec);
@@ -2178,7 +2120,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
     }
 
-    void ShowSplash(bool readyPreview = false)
+    void ShowSplash(bool preview = false)
     {
         WNDCLASSEXW wc{ sizeof(wc) };
         wc.lpfnWndProc = SplashProc;
@@ -2192,18 +2134,11 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         const RECT m = mi.rcMonitor;
         g_splash.start = GetTickCount64();
         g_splash.logRead = 0;
-        g_splash.preview = readyPreview;
-        g_splash.ready = readyPreview;
-        if (readyPreview)
-            g_pad = ShownPad();
+        g_splash.preview = preview;
         // Never active, mouse passes through: the game keeps the keyboard and the pad.
         g_splash.hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wc.lpszClassName, kAppTitle,
                                         WS_POPUP, m.left, m.top, m.right - m.left, m.bottom - m.top, nullptr, nullptr, wc.hInstance, nullptr);
         SetLayeredWindowAttributes(g_splash.hwnd, 0, 255, LWA_ALPHA);
-        RAWINPUTDEVICE rid{ 0x01, 0x05, RIDEV_INPUTSINK, g_splash.hwnd };   // game pads
-        RegisterRawInputDevices(&rid, 1, sizeof(rid));
-        if (readyPreview)
-            WatchInput(g_splash.hwnd);
         ShowWindow(g_splash.hwnd, SW_SHOWNOACTIVATE);
         SetTimer(g_splash.hwnd, kSplashTimer, 50, nullptr);
         // Music (assets/SplashAudio.mp3, RCDATA 2) looped at the volume of Settings until the cover fades.
@@ -3411,6 +3346,35 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             Snap(hwnd, dir, (std::wstring(L"notice-") + name).c_str());
             g_notice.n = nullptr;
         }
+        // The loading cover in each stage.
+        struct Cover { const wchar_t* name; long long left, turning; bool pipelines, busy; double share; };
+        for (const Cover& v : { Cover{ L"cover-1-compiling", 40101, 0, false, false, 0.18 }, Cover{ L"cover-2-translating", 0, 1204, true, true, 1.0 },
+                                Cover{ L"cover-3-starting", 0, 0, true, false, 1.0 } })
+        {
+            g_splash = {};
+            g_splash.left = v.left;
+            g_splash.cacheDone = v.pipelines;
+            g_splash.progress = g_splash.shownProgress = v.share;
+            g_splash.turningNow = v.busy;
+            g_splash.turning = v.turning;
+            g_splash.turningOf = 5000;
+            const RECT c{ 0, 0, 1280, 720 };
+            HDC screen = GetDC(nullptr);
+            HDC mem = CreateCompatibleDC(screen);
+            HBITMAP bmp = CreateCompatibleBitmap(screen, c.right, c.bottom);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            HBRUSH ground = CreateSolidBrush(kGround);
+            FillRect(mem, &c, ground);
+            DeleteObject(ground);
+            SetBkMode(mem, TRANSPARENT);
+            DrawCover(mem, c);
+            SelectObject(mem, old);
+            SavePng(bmp, c.right, c.bottom, dir / (std::wstring(v.name) + L".png"));
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(nullptr, screen);
+        }
+        g_splash = {};
     }
 
     // --- Actions ---------------------------------------------------------------------------
@@ -4070,15 +4034,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     g_font.tile = face(60, FW_BOLD);
 
     const wchar_t* previewProgress = wcsstr(GetCommandLineW(), L"--preview-progress=");
-    if (wcsstr(GetCommandLineW(), L"--preview-ready") || previewProgress)
+    if (previewProgress)
     {
-        ShowSplash(true);   // test: the "Play" cover alone (Enter / A / Cross closes it)
-        if (previewProgress)
-        {
-            // test: the loading cover with its progress bar at a given share (0..1)
-            g_splash.ready = false;
-            g_splash.progress = g_splash.shownProgress = std::clamp(_wtof(previewProgress + 19), 0.0, 1.0);
-        }
+        // test: the loading cover with its progress bar at a given share (0..1)
+        ShowSplash(true);
+        g_splash.progress = g_splash.shownProgress = std::clamp(_wtof(previewProgress + 19), 0.0, 1.0);
         MSG msg;
         while (GetMessageW(&msg, nullptr, 0, 0) > 0)
         {
