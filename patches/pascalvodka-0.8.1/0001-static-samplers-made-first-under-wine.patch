@@ -1,0 +1,40 @@
+diff --git a/crates/larp-gpu/src/pipeline/samplers.rs b/crates/larp-gpu/src/pipeline/samplers.rs
+index 91c1984b..cc49823b 100644
+--- a/crates/larp-gpu/src/pipeline/samplers.rs
++++ b/crates/larp-gpu/src/pipeline/samplers.rs
+@@ -14,8 +14,9 @@
+ //! a blob's name ([`places`]): blobs written before this are not read.
+ //! Only VODKA's own blob names change: the serialized root signatures stay
+ //! byte for byte the same, so the driver's own shader cache still serves
+-//! what it holds, and pipelines without static samplers, AMD, Intel and Wine
+-//! are as before.
++//! what it holds, and pipelines without static samplers, AMD and Intel are as
++//! before. Under Wine they are made in this order too, and no name changes:
++//! there the place is in the key of the driver's own cache ([`prime`]).
+ 
+ use std::sync::{Mutex, OnceLock};
+ 
+@@ -80,11 +81,22 @@ unsafe impl Send for Made {}
+ 
+ /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
+ static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
++/// Under Wine on an NVIDIA card: only kept, nothing is named by them.
++static WINE: OnceLock<Mutex<Made>> = OnceLock::new();
+ 
+ /// Makes the title's samplers in their order. Called right after the device
+ /// is made, before anything else has a static sampler.
+ pub(crate) fn prime(device: &ID3D12Device) {
+-    if crate::host::on_wine() || !nvidia(device) {
++    if !nvidia(device) {
++        return;
++    }
++    if crate::host::on_wine() {
++        // The blobs' names stay as they were: vkd3d-proton's hold no compiled code, the driver's own cache does.
++        // There the place is part of the key: without a fixed order each start compiled about a thousand shaders
++        // again and saved them once more, 400 MB a start, until the cache's file passed 4 GB.
++        let roots: Vec<_> = TITLE.iter().filter_map(|w| root_with(device, w).ok()).collect();
++        tracing::info!(target: "larp_gpu::host", samplers = roots.len(), of = TITLE.len(), "static samplers: made first, in a fixed order (NVIDIA under Wine)");
++        let _ = WINE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+         return;
+     }
+     let mut roots = Vec::with_capacity(TITLE.len());

@@ -9,6 +9,8 @@
     { L"waiting", L"ожидание" },
     { L"done", L"готово" },
     { L"left", L"осталось" },
+    { L"This Wine is slow for the game", L"Этот Wine слишком медленный для игры" },
+    { L"This Wine passes every wait between the game's threads through another process, which costs about a third of the frame rate. Use GE-Proton with WINEFSYNC=1, or a Linux kernel with ntsync (6.14 or newer).", L"Этот Wine проводит каждое ожидание между потоками игры через другой процесс, и это стоит примерно трети частоты кадров. Используйте GE-Proton с WINEFSYNC=1 или ядро Linux с ntsync (6.14 или новее)." },
     { L"The shader cache is full", L"Кэш шейдеров переполнен" },
     { L"NVIDIA's Linux driver can't find anything it saved past 4 GB, so the game prepares the same shaders at every start. Delete that cache and the next start is long once, then short again.", L"Драйвер NVIDIA для Linux не находит то, что сохранил после 4 ГБ, поэтому игра готовит одни и те же шейдеры при каждом запуске. Удалите этот кэш: следующий запуск будет долгим один раз, потом снова быстрым." },
     { L"Delete the cache", L"Удалить кэш" },

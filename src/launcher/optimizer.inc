@@ -487,6 +487,42 @@
         }
         return full;
     }
+    // Wine without fsync or ntsync: an uncontended semaphore up and down costs two requests to the wineserver
+    // (36 us measured, 1 us with fsync; the game went from 21 to 34 FPS in like scenes with it). Microseconds each.
+    double SemaphoreCost()
+    {
+        const HANDLE s = CreateSemaphoreW(nullptr, 0, 1, nullptr);
+        if (!s)
+            return 0.0;
+        LARGE_INTEGER f{}, a{}, b{};
+        QueryPerformanceFrequency(&f);
+        constexpr int kTimes = 500;
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < kTimes; ++i)
+        {
+            ReleaseSemaphore(s, 1, nullptr);
+            WaitForSingleObject(s, 0);
+        }
+        QueryPerformanceCounter(&b);
+        CloseHandle(s);
+        return static_cast<double>(b.QuadPart - a.QuadPart) * 1e6 / static_cast<double>(f.QuadPart) / kTimes;
+    }
+
+    // Told once for good (config\\slow-wine-told.txt). False: the player went back.
+    bool WineAllowsStart()
+    {
+        std::error_code ec;
+        const fs::path told = ConfigFile(L"slow-wine-told.txt");
+        if (!OnWine() || fs::exists(told, ec))
+            return true;
+        const double cost = SemaphoreCost();
+        LayerLog(L"Wine: a semaphore up and down takes " + std::to_wstring(cost) + L" us");
+        if (cost < 8.0)
+            return true;
+        std::ofstream(told) << cost << " us\n";
+        return Ask(notices::SlowWine()) == 0;
+    }
+
     // Asked once a run of Hleb, before a start. False: the player went back instead of answering.
     bool DriverCacheAllowsStart()
     {

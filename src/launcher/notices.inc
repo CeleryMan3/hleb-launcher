@@ -67,6 +67,13 @@
                        L"Le pilote Linux de NVIDIA ne retrouve rien de ce qu'il enregistre au-delà de 4 Go : le jeu prépare les mêmes shaders à chaque lancement. Supprimez ce cache : le prochain lancement sera long une fois, puis de nouveau court."),
                      {}, { T(L"Delete the cache", L"Supprimer le cache"), NotNowText() } };
         }
+        Notice SlowWine()   // Linux only (WineAllowsStart)
+        {
+            return { T(L"This Wine is slow for the game", L"Ce Wine est lent pour le jeu"),
+                     T(L"This Wine passes every wait between the game's threads through another process, which costs about a third of the frame rate. Use GE-Proton with WINEFSYNC=1, or a Linux kernel with ntsync (6.14 or newer).",
+                       L"Ce Wine fait passer chaque attente entre les threads du jeu par un autre processus, ce qui coûte environ un tiers des images par seconde. Utilisez GE-Proton avec WINEFSYNC=1, ou un noyau Linux avec ntsync (6.14 ou plus récent)."),
+                     {}, { T(L"Play anyway", L"Jouer quand même"), NotNowText() } };
+        }
         Notice ShaderMemory()
         {
             return { T(L"Prevent a known crash", L"Éviter un plantage connu"),
@@ -213,6 +220,7 @@
                 { L"old-driver", OldDriver(L"560.94") },
                 { L"shader-memory", ShaderMemory() },
                 { L"driver-cache-full", DriverCacheFull() },
+                { L"slow-wine", SlowWine() },
                 { L"game-not-found", GameNotFound() },
                 { L"game-moved", GameMoved() },
                 { L"wrong-folder", WrongFolder() },

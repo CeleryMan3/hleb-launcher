@@ -1538,7 +1538,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             g_status = T(L"Install the NVIDIA driver, then press Play.", L"Installez le pilote NVIDIA, puis appuyez sur Jouer.");
             return false;
         }
-        if (!DriverCacheAllowsStart())
+        if (!WineAllowsStart() || !DriverCacheAllowsStart())
             return false;
         comparing::PutBack();   // before anything reads settings.ini
         if (g_auto)
@@ -1946,7 +1946,11 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             ReadPlayLog();
             HWND game = g_splash.gamePid ? GameWindow(g_splash.gamePid) : nullptr;
             // The game window's title carries the count: the cover is hidden while another program is in front.
-            if (const std::wstring title = SplashTitle(); game && title != g_splash.title)
+            // The runner writes its own there every few seconds, so what it says now is looked at.
+            wchar_t named[128] = L"";
+            if (game)
+                GetWindowTextW(game, named, 128);
+            if (const std::wstring title = SplashTitle(); game && title != named)
             {
                 DWORD_PTR r = 0;
                 SendMessageTimeoutW(game, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title.c_str()), SMTO_ABORTIFHUNG, 200, &r);

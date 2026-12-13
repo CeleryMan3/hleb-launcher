@@ -1,0 +1,83 @@
+diff --git a/crates/larp-loader/src/crash.rs b/crates/larp-loader/src/crash.rs
+index 1cdc9152..213b716c 100644
+--- a/crates/larp-loader/src/crash.rs
++++ b/crates/larp-loader/src/crash.rs
+@@ -393,6 +393,9 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
+     if unsafe { emulate_amd_only(info) } {
+         return -1; // EXCEPTION_CONTINUE_EXECUTION
+     }
++    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && passing_fault(fault) {
++        return -1; // EXCEPTION_CONTINUE_EXECUTION
++    }
+     if FATAL.contains(&fault.ExceptionCode) {
+         // SAFETY: as above.
+         unsafe { report("first-chance exception", info, false) };
+@@ -400,6 +403,68 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
+     EXCEPTION_CONTINUE_SEARCH
+ }
+ 
++/// Faults of [`passing_fault`] in all, and the last one's address, code and how often in a row.
++static PASSING: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
++
++/// A read or write that faulted on memory that allows it by the time this
++/// looks: another thread was changing the mapping or the protection there
++/// and is done (seen under GE-Proton, whose threads wake each other far
++/// sooner than plain Wine's). The instruction is run again, after a short
++/// sleep from the second time on. One that goes on faulting
++/// at the same place is a real one: after [`TRIES`] it is reported.
++fn passing_fault(fault: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
++    use std::sync::atomic::Ordering::Relaxed;
++    use windows_sys::Win32::System::Memory::{
++        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE,
++        VirtualQuery,
++    };
++    const TRIES: usize = 200;
++    const ALL: usize = 100_000;
++    if fault.NumberParameters < 2 || fault.ExceptionInformation[0] > 1 {
++        return false;
++    }
++    let (write, at, code) = (fault.ExceptionInformation[0] == 1, fault.ExceptionInformation[1], fault.ExceptionAddress as usize);
++    // SAFETY: plain data filled in by the query, a valid out pointer of the right size.
++    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
++    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
++    let can = match info.Protect {
++        PAGE_READWRITE | PAGE_EXECUTE_READWRITE => true,
++        PAGE_READONLY | PAGE_EXECUTE_READ => !write,
++        _ => false,
++    };
++    if n == 0 || info.State != MEM_COMMIT || !can {
++        return false;
++    }
++    let row = if PASSING[1].swap(at, Relaxed) == at && PASSING[2].swap(code, Relaxed) == code {
++        PASSING[3].fetch_add(1, Relaxed) + 1
++    } else {
++        PASSING[2].store(code, Relaxed);
++        PASSING[3].store(0, Relaxed);
++        0
++    };
++    let all = PASSING[0].fetch_add(1, Relaxed);
++    if all < 12 || row == TRIES {
++        eprintln!(
++            "larp: a {} of {at:#x} by {code:#x} faulted on memory that allows it now ({} in a row, {} in all): region {:#x}+{:#x} of {:#x}, type {:#x}, protection {:#x}",
++            if write { "write" } else { "read" },
++            row + 1,
++            all + 1,
++            info.BaseAddress as usize,
++            info.RegionSize,
++            info.AllocationBase as usize,
++            info.Type,
++            info.Protect,
++        );
++    }
++    if row >= TRIES || all >= ALL {
++        return false;
++    }
++    if row > 0 {
++        std::thread::sleep(std::time::Duration::from_millis(1));
++    }
++    true
++}
++
+ /// For an unhandled-exception filter: reports the exception that is about
+ /// to end the process, and appends it to the crash log.
+ ///

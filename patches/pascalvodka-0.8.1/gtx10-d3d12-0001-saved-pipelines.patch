@@ -1,0 +1,533 @@
+--- a/meshemu/proxy/proxy.cpp
++++ b/meshemu/proxy/proxy.cpp
+@@ -2,6 +2,7 @@
+ // ABI v7: the mesh shader runs as the vertex shader, the compute pass writes only indices (see docs/DESIGN.md).
+ #include <windows.h>
+ #include <d3d12.h>
++#include <bcrypt.h>
+ #ifdef __MINGW32__
+ #include <dxguids/dxguids.h>  // __uuidof for MinGW (DirectX-Headers)
+ #endif
+@@ -19,6 +20,7 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <thread>
++#include <type_traits>
+ #include <vector>
+ 
+ #include <share.h>  // _SH_DENYWR (MinGW)
+@@ -263,8 +265,13 @@
+     // Same parameter layout with mesh/ALL params visible to compute and other stage-only params turned into
+     // placeholders, so graphics root arguments can be replayed by index for the mesh-as-compute dispatch.
+     ID3D12RootSignature* compute = nullptr;
++    // SHA-256 of the serialized root signature and of its compute variant, as given to the runtime (PsoIdentity).
++    bool hashed = false;
++    BYTE hash[32] = {}, computeHash[32] = {};
+ };
+ 
++static bool Sha256(const void* p, size_t n, BYTE out[32]);
++
+ static std::shared_mutex g_rsMu;
+ static std::unordered_map<ID3D12RootSignature*, RsInfo> g_rs;
+ 
+@@ -419,6 +426,8 @@
+     RsInfo info;
+     ID3DBlob* cb = nullptr;
+     ID3DBlob* nb = RewriteRootSignature(blob, len, info, &cb);
++    info.hashed = Sha256(nb ? nb->GetBufferPointer() : blob, nb ? nb->GetBufferSize() : len, info.hash) &&
++                  (!cb || Sha256(cb->GetBufferPointer(), cb->GetBufferSize(), info.computeHash));
+     HRESULT hr = nb ? orig(self, nodeMask, nb->GetBufferPointer(), nb->GetBufferSize(), riid, out)
+                     : orig(self, nodeMask, blob, len, riid, out);
+     if (cb) {
+@@ -1158,6 +1167,8 @@
+     if (WriteFileBytes(dump + Widen(pair), "", 0)) RequestConvert();
+ }
+ 
++#include "psostore.inc"
++
+ // Build the emulation pipelines for e from the cache. Returns false (with reason) if not possible yet.
+ static int PrepassBias(const EmuPso* e);
+ static void BiasStream(std::vector<char>& buf, int bias);
+@@ -1203,7 +1214,7 @@
+     cd.pRootSignature = ri->compute;
+     cd.CS = {csBytes.data(), csBytes.size()};
+     ID3D12PipelineState *cs = nullptr, *gfx = nullptr;
+-    HRESULT hr = dev->CreateComputePipelineState(&cd, IID_PPV_ARGS(&cs));
++    HRESULT hr = PsoMakeCompute(dev, cd, e->rs, &cs);
+     if (FAILED(hr)) {
+         Log("CreateComputePipelineState for ms=%s%s failed %08x", e->ms.c_str(), precached ? " (precached)" : "", hr);
+         precacheFailed();
+@@ -1218,9 +1229,7 @@
+         b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{e->psBytes.data(), e->psBytes.size()});
+     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
+     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+-    auto nd = b.desc();
+-    hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
+-                                                                       REFIID, void**))(dev, &nd, IID_PPV_ARGS(&gfx));
++    hr = PsoMakeStream(dev, b, &gfx);
+     if (FAILED(hr)) {
+         Log("emulated graphics PSO for ms=%s ps=%s%s failed %08x", e->ms.c_str(), e->ps.c_str(),
+             precached ? " (precached)" : "", hr);
+@@ -1321,10 +1330,8 @@
+         b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{e->psBytes.data(), e->psBytes.size()});
+     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
+     b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+-    auto nd = b.desc();
+     ID3D12PipelineState* pso = nullptr;
+-    HRESULT hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
+-                                                                       REFIID, void**))(dev, &nd, IID_PPV_ARGS(&pso));
++    HRESULT hr = PsoMakeStream(dev, b, &pso);
+     if (FAILED(hr)) {
+         e->cornerNo = true;
+         g_cornerRefused.fetch_add(1);
+--- /dev/null
++++ b/meshemu/proxy/psostore.inc
+@@ -0,0 +1,448 @@
++// ---------------------------------------------------------------------------------------------
++// Saved copies of the converted pipelines (meshemu\pso\<identity>.pso). The emulator's own pipeline library never
++// sees them (Hk_LibLoadPipeline, Hk_LibStorePipeline: what it would save is the placeholder), so without this every
++// one is compiled again at each start unless the driver still has it in its own cache.
++//  - The identity is a SHA-256 of everything the pipeline is made of, by content: every shader's bytes, the
++//    serialized root signature as given to the runtime, each state field (never padding or pointers). The depth
++//    bias is part of the state. Another conversion or another state is another file; nothing has to be thrown away.
++//  - Whether a copy fits this card and driver is the runtime's to say: it refuses another adapter's or driver's.
++//    A refused or damaged copy is made again and replaced, that one only.
++//  - One file a pipeline: no shared file to outgrow 32-bit offsets or to lose whole. Written to a temporary name
++//    and renamed, by a thread of its own.
++//  - Bounded: pso-cache.txt holds the size in MB (default 1024, 0 turns all of this off). Over it, the copies that
++//    were quick to compile, seldom used and long unused go first. Nothing is written with under 2 GB free.
++// On Linux (vkd3d-proton) a copy holds the translated shader but not always the driver's compiled code: the times
++// in the log tell whether a hit was worth anything.
++// ---------------------------------------------------------------------------------------------
++
++#pragma comment(lib, "bcrypt.lib")
++
++constexpr UINT kPsoFormat = 1;  // of the file and of the identity: raise it when either changes
++struct PsoFileHeader {
++    char magic[4];  // "HPSO"
++    UINT format;
++    BYTE identity[32];
++    BYTE check[32];      // SHA-256 of the blob
++    UINT64 size;         // of the blob, right after the header
++    // Not covered by anything: only used to choose what to drop. Written in place.
++    UINT64 lastUse;      // FILETIME
++    UINT uses;           // starts it was used in (at most one an hour)
++    UINT buildMs;        // what it cost without a copy
++};
++static_assert(sizeof(PsoFileHeader) == 96, "the file layout");
++
++struct PsoStats {
++    std::atomic<uint64_t> hits{0}, misses{0}, refused{0}, damaged{0}, stored{0}, dropped{0}, noBlob{0};
++    std::atomic<uint64_t> hitUs{0}, missUs{0}, missCpuUs{0}, hitMaxUs{0}, missMaxUs{0};
++};
++static PsoStats g_psoStats;
++static std::atomic<UINT64> g_psoCap{1024ull << 20}, g_psoBytes{0};
++
++static bool Sha256(const void* p, size_t n, BYTE out[32]) {
++    return n <= 0x7fffffff && BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, (PUCHAR)p, (ULONG)n, out, 32) == 0;
++}
++
++// What a pipeline is made of, as bytes to hash.
++struct PsoIdentity {
++    std::vector<char> b;
++    bool ok = true;
++    void raw(const void* p, size_t n) { b.insert(b.end(), (const char*)p, (const char*)p + n); }
++    template <typename T>
++    void v(const T& x) {
++        static_assert(std::is_scalar<T>::value && !std::is_pointer<T>::value, "by content only");
++        raw(&x, sizeof(x));
++    }
++    void text(const char* s) {
++        UINT n = s ? (UINT)strlen(s) : 0;
++        v(n);
++        if (n) raw(s, n);
++    }
++    void shader(const D3D12_SHADER_BYTECODE& s) {
++        UINT64 n = s.pShaderBytecode ? s.BytecodeLength : 0;
++        v(n);
++        if (n) raw(s.pShaderBytecode, (size_t)n);
++    }
++    template <typename T>
++    void stencil(const T& s) { v(s.StencilFailOp), v(s.StencilDepthFailOp), v(s.StencilPassOp), v(s.StencilFunc); }
++    template <typename T>
++    void depth(const T& d) {
++        v(d.DepthEnable), v(d.DepthWriteMask), v(d.DepthFunc), v(d.StencilEnable);
++        stencil(d.FrontFace), stencil(d.BackFace);
++    }
++    void rootSignature(ID3D12RootSignature* rs, bool compute);
++    void item(const StreamView::Item& it);
++    bool hash(BYTE out[32]) const { return ok && Sha256(b.data(), b.size(), out); }
++};
++
++// `compute`: the variant for the mesh-as-compute pass of `rs` (RsInfo::compute).
++void PsoIdentity::rootSignature(ID3D12RootSignature* rs, bool compute) {
++    if (!rs) return v(0u);
++    RsInfo* ri = FindRs(rs);
++    if (!ri || !ri->hashed) {
++        ok = false;  // not one of ours: no telling what it holds
++        return;
++    }
++    raw(compute ? ri->computeHash : ri->hash, 32);
++}
++
++void PsoIdentity::item(const StreamView::Item& it) {
++    v((UINT)it.type);
++#define INNER(T) (((const SubObj<T>*)it.ptr)->inner)
++    switch (it.type) {
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: return rootSignature(INNER(ID3D12RootSignature*), false);
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: return shader(INNER(D3D12_SHADER_BYTECODE));
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: {
++        auto& d = INNER(D3D12_BLEND_DESC);
++        v(d.AlphaToCoverageEnable), v(d.IndependentBlendEnable);
++        for (auto& t : d.RenderTarget) {
++            v(t.BlendEnable), v(t.LogicOpEnable), v(t.SrcBlend), v(t.DestBlend), v(t.BlendOp), v(t.SrcBlendAlpha);
++            v(t.DestBlendAlpha), v(t.BlendOpAlpha), v(t.LogicOp), v(t.RenderTargetWriteMask);
++        }
++        return;
++    }
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: {
++        auto& d = INNER(D3D12_DEPTH_STENCIL_DESC);
++        depth(d), v(d.StencilReadMask), v(d.StencilWriteMask);
++        return;
++    }
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: {
++        auto& d = INNER(D3D12_DEPTH_STENCIL_DESC1);
++        depth(d), v(d.StencilReadMask), v(d.StencilWriteMask), v(d.DepthBoundsTestEnable);
++        return;
++    }
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2: {
++        auto& d = INNER(D3D12_DEPTH_STENCIL_DESC2);
++        depth(d), v(d.DepthBoundsTestEnable);
++        for (auto* f : {&d.FrontFace, &d.BackFace}) v(f->StencilReadMask), v(f->StencilWriteMask);
++        return;
++    }
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: {
++        auto& d = INNER(D3D12_RT_FORMAT_ARRAY);
++        v(d.NumRenderTargets);
++        for (UINT i = 0; i < d.NumRenderTargets && i < 8; i++) v(d.RTFormats[i]);
++        return;
++    }
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: {
++        auto& d = INNER(D3D12_INPUT_LAYOUT_DESC);
++        v(d.NumElements);
++        for (UINT i = 0; i < d.NumElements; i++) {
++            auto& e = d.pInputElementDescs[i];
++            text(e.SemanticName), v(e.SemanticIndex), v(e.Format), v(e.InputSlot), v(e.AlignedByteOffset);
++            v(e.InputSlotClass), v(e.InstanceDataStepRate);
++        }
++        return;
++    }
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: {
++        auto& d = INNER(D3D12_VIEW_INSTANCING_DESC);
++        v(d.ViewInstanceCount), v(d.Flags);
++        for (UINT i = 0; i < d.ViewInstanceCount; i++)
++            v(d.pViewInstanceLocations[i].ViewportArrayIndex), v(d.pViewInstanceLocations[i].RenderTargetArrayIndex);
++        return;
++    }
++    // Four-byte fields throughout: no padding.
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER: return raw(&INNER(D3D12_RASTERIZER_DESC), sizeof(D3D12_RASTERIZER_DESC));
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1: return raw(&INNER(D3D12_RASTERIZER_DESC1), sizeof(D3D12_RASTERIZER_DESC1));
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2: return raw(&INNER(D3D12_RASTERIZER_DESC2), sizeof(D3D12_RASTERIZER_DESC2));
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC: return raw(&INNER(DXGI_SAMPLE_DESC), sizeof(DXGI_SAMPLE_DESC));
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:
++    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: return v(INNER(UINT));
++    default: ok = false;  // stream output and whatever comes later: not saved rather than saved wrongly
++    }
++#undef INNER
++}
++
++static std::wstring PsoDir() { return g_dir + L"pso\\"; }
++static std::wstring PsoPath(const BYTE id[32]) {
++    static const wchar_t* hex = L"0123456789abcdef";
++    std::wstring s;
++    for (int i = 0; i < 32; i++) s += hex[id[i] >> 4], s += hex[id[i] & 15];
++    return PsoDir() + s + L".pso";
++}
++static UINT64 FileNow() {
++    FILETIME t;
++    GetSystemTimeAsFileTime(&t);
++    return (UINT64)t.dwHighDateTime << 32 | t.dwLowDateTime;
++}
++constexpr UINT64 kFileHour = 36000000000ull;
++
++// The saved copy of a pipeline, checked: 1 found, 0 none, -1 damaged.
++static int PsoLoad(const BYTE id[32], std::vector<char>& blob) {
++    std::wstring path = PsoPath(id);
++    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                           nullptr, OPEN_EXISTING, 0, nullptr);
++    if (f == INVALID_HANDLE_VALUE) return 0;
++    PsoFileHeader h = {};
++    LARGE_INTEGER len = {};
++    DWORD got = 0;
++    BYTE check[32];
++    bool good = ReadFile(f, &h, sizeof(h), &got, nullptr) && got == sizeof(h) && !memcmp(h.magic, "HPSO", 4) &&
++                h.format == kPsoFormat && !memcmp(h.identity, id, 32) && GetFileSizeEx(f, &len) && h.size &&
++                h.size < (256u << 20) && (UINT64)len.QuadPart == sizeof(h) + h.size;
++    if (good) {
++        blob.resize((size_t)h.size);
++        good = ReadFile(f, blob.data(), (DWORD)h.size, &got, nullptr) && got == h.size &&
++               Sha256(blob.data(), blob.size(), check) && !memcmp(check, h.check, 32);
++    }
++    UINT64 now = FileNow();
++    if (good && now > h.lastUse + kFileHour) {
++        h.lastUse = now;
++        h.uses++;
++        SetFilePointer(f, (LONG)offsetof(PsoFileHeader, lastUse), nullptr, FILE_BEGIN);
++        WriteFile(f, &h.lastUse, sizeof(h.lastUse) + sizeof(h.uses), &got, nullptr);
++    }
++    CloseHandle(f);
++    return good ? 1 : -1;
++}
++
++// Drops copies until `keep` bytes are left: cheap to compile, seldom used and long unused ones first.
++static void PsoTrim(UINT64 keep) {
++    struct Entry { double worth; UINT64 size; std::wstring path; };
++    std::vector<Entry> all;
++    UINT64 total = 0, now = FileNow();
++    WIN32_FIND_DATAW fd;
++    HANDLE s = FindFirstFileW((PsoDir() + L"*.pso").c_str(), &fd);
++    if (s == INVALID_HANDLE_VALUE) return;
++    do {
++        Entry e = {0, (UINT64)fd.nFileSizeHigh << 32 | fd.nFileSizeLow, PsoDir() + fd.cFileName};
++        PsoFileHeader h = {};
++        if (FILE* f = _wfopen(e.path.c_str(), L"rb")) {
++            if (fread(&h, sizeof(h), 1, f) == 1 && !memcmp(h.magic, "HPSO", 4) && h.format == kPsoFormat) {
++                double days = now > h.lastUse ? (double)(now - h.lastUse) / (24.0 * kFileHour) : 0;
++                e.worth = (h.buildMs + 1.0) * (h.uses + 1.0) / (1.0 + days);
++            }
++            fclose(f);
++        }
++        total += e.size;
++        all.push_back(std::move(e));
++    } while (FindNextFileW(s, &fd));
++    FindClose(s);
++    std::sort(all.begin(), all.end(), [](const Entry& a, const Entry& b) { return a.worth < b.worth; });
++    uint64_t n = 0;
++    for (auto& e : all) {
++        if (total <= keep) break;
++        if (!DeleteFileW(e.path.c_str())) continue;
++        total -= e.size;
++        n++;
++    }
++    g_psoBytes = total;
++    g_psoStats.dropped.fetch_add(n);
++    Log("pipeline copies: %llu dropped to stay within %llu MB, %llu MB left", (unsigned long long)n,
++        (unsigned long long)(g_psoCap.load() >> 20), (unsigned long long)(total >> 20));
++}
++
++// At the first use: the size from pso-cache.txt, what is there, and temporary files of a run that was cut off.
++static bool PsoStoreOn() {
++    static std::once_flag once;
++    std::call_once(once, [] {
++        if (FILE* f = _wfopen((g_dir + L"pso-cache.txt").c_str(), L"rb")) {
++            unsigned mb = 0;
++            if (fscanf(f, "%u", &mb) == 1) g_psoCap = (UINT64)mb << 20;
++            fclose(f);
++        }
++        if (!g_psoCap.load()) {
++            Log("pipeline copies: OFF (pso-cache.txt)");
++            return;
++        }
++        CreateDirectoryW(PsoDir().c_str(), nullptr);
++        UINT64 total = 0, n = 0;
++        WIN32_FIND_DATAW fd;
++        HANDLE s = FindFirstFileW((PsoDir() + L"*").c_str(), &fd);
++        if (s != INVALID_HANDLE_VALUE) {
++            do {
++                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
++                std::wstring name = fd.cFileName;
++                if (name.size() > 4 && name.compare(name.size() - 4, 4, L".tmp") == 0) {
++                    DeleteFileW((PsoDir() + name).c_str());
++                    continue;
++                }
++                total += (UINT64)fd.nFileSizeHigh << 32 | fd.nFileSizeLow;
++                n++;
++            } while (FindNextFileW(s, &fd));
++            FindClose(s);
++        }
++        g_psoBytes = total;
++        Log("pipeline copies: %llu found, %llu MB of at most %llu MB (pso-cache.txt)", (unsigned long long)n,
++            (unsigned long long)(total >> 20), (unsigned long long)(g_psoCap.load() >> 20));
++    });
++    return g_psoCap.load() != 0;
++}
++
++static void PsoSave(const BYTE id[32], ID3D12PipelineState* pso, UINT buildMs) {
++    ULARGE_INTEGER room = {};
++    if (GetDiskFreeSpaceExW(g_dir.c_str(), &room, nullptr, nullptr) && room.QuadPart < (2ull << 30)) {
++        LOG_N(1, "pipeline copies: under 2 GB free on the disk, none written");
++        return;
++    }
++    ID3DBlob* b = nullptr;
++    HRESULT hr = pso->GetCachedBlob(&b);
++    if (FAILED(hr) || !b || !b->GetBufferSize()) {
++        g_psoStats.noBlob.fetch_add(1);
++        LOG_N(5, "pipeline copies: the driver gives none (%08x)", hr);
++        if (b) b->Release();
++        return;
++    }
++    PsoFileHeader h = {{'H', 'P', 'S', 'O'}, kPsoFormat};
++    memcpy(h.identity, id, 32);
++    h.size = b->GetBufferSize();
++    h.lastUse = FileNow();
++    h.uses = 1;
++    h.buildMs = buildMs;
++    std::wstring path = PsoPath(id), tmp = path + L".tmp";
++    bool ok = Sha256(b->GetBufferPointer(), b->GetBufferSize(), h.check);
++    if (FILE* f = ok ? _wfopen(tmp.c_str(), L"wb") : nullptr) {
++        ok = fwrite(&h, sizeof(h), 1, f) == 1 && fwrite(b->GetBufferPointer(), b->GetBufferSize(), 1, f) == 1;
++        ok = fclose(f) == 0 && ok;
++        ok = ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
++        if (!ok) DeleteFileW(tmp.c_str());
++    } else {
++        ok = false;
++    }
++    if (ok) {
++        g_psoStats.stored.fetch_add(1);
++        if (g_psoBytes.fetch_add(sizeof(h) + h.size) + sizeof(h) + h.size > g_psoCap.load())
++            PsoTrim(g_psoCap.load() / 10 * 9);
++    } else {
++        LOG_N(5, "pipeline copies: one could not be written (%lu)", GetLastError());
++    }
++    b->Release();
++}
++
++struct PsoSaveJob { BYTE id[32]; ID3D12PipelineState* pso; UINT buildMs; };
++static std::mutex g_psoSaveMu;
++static std::condition_variable g_psoSaveCv;
++static std::deque<PsoSaveJob> g_psoSaves;
++
++static void PsoSaveLater(const BYTE id[32], ID3D12PipelineState* pso, UINT buildMs) {
++    static std::once_flag started;
++    std::call_once(started, [] {
++        std::thread([] {
++            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++            for (;;) {
++                PsoSaveJob j;
++                {
++                    std::unique_lock<std::mutex> lk(g_psoSaveMu);
++                    g_psoSaveCv.wait(lk, [] { return !g_psoSaves.empty(); });
++                    j = g_psoSaves.front();
++                    g_psoSaves.pop_front();
++                }
++                PsoSave(j.id, j.pso, j.buildMs);
++                j.pso->Release();
++            }
++        }).detach();
++    });
++    PsoSaveJob j = {{}, pso, buildMs};
++    memcpy(j.id, id, 32);
++    pso->AddRef();
++    {
++        std::lock_guard<std::mutex> lk(g_psoSaveMu);
++        g_psoSaves.push_back(j);
++    }
++    g_psoSaveCv.notify_one();
++}
++
++static UINT64 PsoClockUs() {
++    LARGE_INTEGER f, t;
++    QueryPerformanceFrequency(&f);
++    QueryPerformanceCounter(&t);
++    return (UINT64)((double)t.QuadPart * 1e6 / (double)f.QuadPart);
++}
++static UINT64 PsoThreadCpuUs() {
++    FILETIME c, e, k, u;
++    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return 0;
++    return (((UINT64)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((UINT64)u.dwHighDateTime << 32 | u.dwLowDateTime)) / 10;
++}
++static void PsoMax(std::atomic<uint64_t>& m, uint64_t v) {
++    uint64_t o = m.load(std::memory_order_relaxed);
++    while (v > o && !m.compare_exchange_weak(o, v)) {}
++}
++
++// Makes a converted pipeline from its saved copy, or without one and saves it. `make` takes the copy (empty: none).
++template <typename Make>
++static HRESULT PsoMake(const PsoIdentity& ident, ID3D12PipelineState** out, Make make) {
++    BYTE id[32];
++    if (!PsoStoreOn() || !ident.hash(id)) return make(D3D12_CACHED_PIPELINE_STATE{}, out);
++    PsoStats& st = g_psoStats;
++    std::vector<char> blob;
++    UINT64 t0 = PsoClockUs();
++    int found = PsoLoad(id, blob);
++    bool done = false;
++    HRESULT hr = E_FAIL;
++    if (found < 0) st.damaged.fetch_add(1);
++    if (found > 0) {
++        hr = make(D3D12_CACHED_PIPELINE_STATE{blob.data(), blob.size()}, out);
++        if (SUCCEEDED(hr)) {
++            UINT64 us = PsoClockUs() - t0;
++            st.hits.fetch_add(1), st.hitUs.fetch_add(us), PsoMax(st.hitMaxUs, us);
++            done = true;
++        } else {
++            st.refused.fetch_add(1);
++            LOG_N(20, "pipeline copies: one refused (%08x), made again", hr);
++        }
++    }
++    if (!done) {
++        UINT64 t1 = PsoClockUs(), c1 = PsoThreadCpuUs();
++        hr = make(D3D12_CACHED_PIPELINE_STATE{}, out);
++        UINT64 us = PsoClockUs() - t1;
++        st.misses.fetch_add(1), st.missUs.fetch_add(us), st.missCpuUs.fetch_add(PsoThreadCpuUs() - c1);
++        PsoMax(st.missMaxUs, us);
++        if (SUCCEEDED(hr)) PsoSaveLater(id, *out, (UINT)(us / 1000));
++    }
++    static std::atomic<UINT64> nextLog{0};
++    UINT64 now = GetTickCount64(), due = nextLog.load();
++    if (now >= due && nextLog.compare_exchange_strong(due, now + 5000)) {
++        uint64_t h = st.hits.load(), m = st.misses.load();
++        Log("pipeline copies: %llu used (%.1f ms each, longest %.0f), %llu made without (%.1f ms each, longest %.0f, "
++            "%.1f ms of this side's processor time), %llu refused, %llu damaged, %llu saved, %llu without a copy from "
++            "the driver, %llu dropped, %llu MB",
++            (unsigned long long)h, h ? st.hitUs.load() / 1e3 / h : 0, st.hitMaxUs.load() / 1e3, (unsigned long long)m,
++            m ? st.missUs.load() / 1e3 / m : 0, st.missMaxUs.load() / 1e3, m ? st.missCpuUs.load() / 1e3 / m : 0,
++            (unsigned long long)st.refused.load(), (unsigned long long)st.damaged.load(),
++            (unsigned long long)st.stored.load(), (unsigned long long)st.noBlob.load(),
++            (unsigned long long)st.dropped.load(), (unsigned long long)(g_psoBytes.load() >> 20));
++    }
++    return hr;
++}
++
++// A graphics pipeline of a whole stream (no copy in it yet).
++static HRESULT PsoMakeStream(ID3D12Device2* dev, StreamBuilder& b, ID3D12PipelineState** out) {
++    auto plain = b.desc();
++    StreamView sv(&plain);
++    PsoIdentity ident;
++    ident.v(kPsoFormat), ident.text("gfx");
++    ident.ok = sv.ok;
++    for (auto& it : sv.items) ident.item(it);
++    return PsoMake(ident, out, [&](const D3D12_CACHED_PIPELINE_STATE& copy, ID3D12PipelineState** o) {
++        StreamBuilder with;
++        if (copy.CachedBlobSizeInBytes) {
++            with.raw(b.buf.data(), b.buf.size());
++            with.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, copy);
++        }
++        auto d = copy.CachedBlobSizeInBytes ? with.desc() : plain;
++        return ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
++                                                                              REFIID, void**))(dev, &d, IID_PPV_ARGS(o));
++    });
++}
++
++// The mesh-as-compute pipeline of root signature `rs` (the app's; desc holds its compute variant).
++static HRESULT PsoMakeCompute(ID3D12Device2* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, ID3D12RootSignature* rs,
++                              ID3D12PipelineState** out) {
++    PsoIdentity ident;
++    ident.v(kPsoFormat), ident.text("cs");
++    ident.rootSignature(rs, true);
++    ident.shader(desc.CS), ident.v(desc.NodeMask), ident.v((UINT)desc.Flags);
++    return PsoMake(ident, out, [&](const D3D12_CACHED_PIPELINE_STATE& copy, ID3D12PipelineState** o) {
++        auto d = desc;
++        d.CachedPSO = copy;
++        return dev->CreateComputePipelineState(&d, IID_PPV_ARGS(o));
++    });
++}
++

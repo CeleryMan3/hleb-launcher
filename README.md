@@ -62,6 +62,13 @@ Hleb was tested on a newer card pretending to be a GTX 1080 Ti, not yet on a rea
 
 Cards older than that can't draw the game, and Hleb says so before it starts.
 
+### Linux
+
+Use a Wine with fast thread waits: GE-Proton with `WINEFSYNC=1`, or a kernel with ntsync (6.14 or newer). Without one, every wait between the game's threads goes through a second process. On a Ryzen 9 3900X with an RTX 5070 Ti, the same kind of scene went from 21 to 34 real FPS with GE-Proton 10-34 in place of Wine 11.23 on kernel 6.8. Hleb measures this before the first start and tells you. It makes no difference on Windows.
+
+- The game folder must hold real files or hard links. GE-Proton shows symbolic links as something else, and the emulator then misses the game's own DLLs.
+- NVIDIA's Linux driver loses what it saves in a shader cache past 4 GB. Hleb offers to delete one that has grown past it.
+
 ## Build
 
 Visual Studio 2022 or clang-cl with the Windows SDK, plus CMake and Ninja:
