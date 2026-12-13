@@ -570,7 +570,7 @@ namespace
         return fit;
     }
     // The runtime in use: the one chosen if it is still there, else the first (Gimzzy's first: it runs here).
-    // A card without mesh shaders (GTX 10): a runtime that emulates them, whatever was chosen; the others
+    // A card without mesh shaders (GTX 10): a runtime that emulates them, whatever else was chosen; the others
     // would leave most of the world undrawn.
     std::wstring ActiveRuntime()
     {
@@ -580,9 +580,14 @@ namespace
         if (all.empty())
             return {};
         if (CanUseMeshEmulation())
+        {
+            // Several that do (two versions of PascalVODKA): the one chosen.
+            if (IsMeshEmulatingRuntime(g_runtime) && std::find(all.begin(), all.end(), g_runtime) != all.end())
+                return g_runtime;
             for (const std::wstring& r : all)
                 if (IsMeshEmulatingRuntime(r))
                     return r;
+        }
         // An AMD or Intel Arc card: LarpCity's build for it (the others are made and tested on NVIDIA).
         for (const std::wstring& r : all)
             if (RuntimeVendorFit(r) == 2)
