@@ -159,10 +159,10 @@ index c1f9768a..d2fa3f0f 100644
 +mod history_tests;
 diff --git a/crates/larp-gpu/src/fsr/history_tests.rs b/crates/larp-gpu/src/fsr/history_tests.rs
 new file mode 100644
-index 00000000..79458b2c
+index 00000000..ef44c9c8
 --- /dev/null
 +++ b/crates/larp-gpu/src/fsr/history_tests.rs
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,248 @@
 +use super::*;
 +
 +fn runtime() -> std::mem::ManuallyDrop<Runtime> {
@@ -172,6 +172,8 @@ index 00000000..79458b2c
 +            handle: std::ptr::null_mut(),
 +            gap: false,
 +        }),
++        max_render: [0; 2],
++        max_upscale: [0; 2],
 +    })
 +}
 +

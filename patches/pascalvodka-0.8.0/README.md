@@ -2,7 +2,7 @@
 
 35 fixes from LarpCity and Vodka that [PascalVODKA](https://github.com/CheatoOfficial/pascalvodka) 0.8.0 does not have, merged by hand where its code differs.
 
-**Not built or tested yet.** They apply cleanly to the commit below. Hleb does not use them: it still downloads PascalVODKA's own releases.
+**Not run in the game yet.** They apply cleanly to the commit below, the result compiles for Windows, and its unit tests pass under Wine, except two in larp-gpu that fail the same way without these patches. Hleb does not use them: it still downloads PascalVODKA's own releases.
 
 Apply them to commit `501f43c4a21a677ea1c97deb7a05bd6b64a7df2c`:
 

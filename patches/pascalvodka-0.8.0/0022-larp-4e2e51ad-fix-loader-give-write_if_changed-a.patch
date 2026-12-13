@@ -6,7 +6,7 @@ Subject: [PATCH 22/35] larp 4e2e51ad: fix(loader): give write_if_changed a
 
 
 diff --git a/crates/larp-loader/src/windows.rs b/crates/larp-loader/src/windows.rs
-index be95389d..1cd01f1e 100644
+index be95389d..1e78dfc8 100644
 --- a/crates/larp-loader/src/windows.rs
 +++ b/crates/larp-loader/src/windows.rs
 @@ -253,10 +253,37 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -44,7 +44,7 @@ index be95389d..1cd01f1e 100644
 +        return Ok(());
 +    };
 +    let _ = std::fs::remove_file(&tmp);
-+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
++    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
 +        return Ok(());
 +    }
 +    Err(error)

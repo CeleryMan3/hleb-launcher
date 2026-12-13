@@ -6,7 +6,7 @@ Subject: [PATCH 32/35] larp 6041: the ray-tracing helper shaders compile with
 
 
 diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
-index 597d6c62..bfae0e1a 100644
+index 597d6c62..e7063c53 100644
 --- a/crates/larp-gpu/src/rt.rs
 +++ b/crates/larp-gpu/src/rt.rs
 @@ -4963,28 +4963,33 @@ fn decoded_indices(triangles: u32) -> u64 {
@@ -384,7 +384,206 @@ index 597d6c62..bfae0e1a 100644
                      .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
                      .unwrap();
              }
-@@ -6637,6 +6684,112 @@ mod meshlet_bounds_tests {
+@@ -6470,6 +6517,190 @@ mod meshlet_bounds_tests {
+                 res
+             }
+         };
++
++        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
++            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++            ..Default::default()
++        };
++        // A separate command stream keeps the single-buffer and multi-buffer helpers isolated.
++        let (multi_queue, multi_alloc, multi_list, multi_fence): (
++            ID3D12CommandQueue,
++            ID3D12CommandAllocator,
++            ID3D12GraphicsCommandList,
++            ID3D12Fence,
++        ) = unsafe {
++            let q = device.CreateCommandQueue(&queue_desc).unwrap();
++            let a = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++            let l: ID3D12GraphicsCommandList =
++                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
++            l.Close().unwrap();
++            let f = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            (q, a, l, f)
++        };
++        let mut multi_fence_val = 0u64;
++        let mut run_multi_pass = |p: &Pass,
++                                  inputs: &[&[u8]],
++                                  constants: &[u32],
++                                  output_initials: &[&[u8]],
++                                  groups: u32|
++         -> Vec<Vec<u8>> {
++            let input_sizes: Vec<u64> = inputs
++                .iter()
++                .map(|bytes| bytes.len().max(256) as u64)
++                .collect();
++            let output_sizes: Vec<u64> = output_initials
++                .iter()
++                .map(|bytes| bytes.len().max(256) as u64)
++                .collect();
++            let uploads: Vec<ID3D12Resource> = inputs
++                .iter()
++                .zip(&input_sizes)
++                .map(|(bytes, &size)| {
++                    let upload = make_buf(
++                        D3D12_HEAP_TYPE_UPLOAD,
++                        size,
++                        D3D12_RESOURCE_FLAG_NONE,
++                        D3D12_RESOURCE_STATE_GENERIC_READ,
++                    );
++                    // SAFETY: mapped upload memory covers the committed buffer.
++                    unsafe {
++                        let mut ptr = std::ptr::null_mut();
++                        upload.Map(0, None, Some(&mut ptr)).unwrap();
++                        std::ptr::write_bytes(ptr.cast::<u8>(), 0, size as usize);
++                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
++                        upload.Unmap(0, None);
++                    }
++                    upload
++                })
++                .collect();
++            let seeds: Vec<ID3D12Resource> = output_initials
++                .iter()
++                .zip(&output_sizes)
++                .map(|(bytes, &size)| {
++                    let seed = make_buf(
++                        D3D12_HEAP_TYPE_UPLOAD,
++                        size,
++                        D3D12_RESOURCE_FLAG_NONE,
++                        D3D12_RESOURCE_STATE_GENERIC_READ,
++                    );
++                    // SAFETY: mapped upload memory covers the committed buffer.
++                    unsafe {
++                        let mut ptr = std::ptr::null_mut();
++                        seed.Map(0, None, Some(&mut ptr)).unwrap();
++                        std::ptr::write_bytes(ptr.cast::<u8>(), 0xEE, size as usize);
++                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
++                        seed.Unmap(0, None);
++                    }
++                    seed
++                })
++                .collect();
++            let outputs: Vec<ID3D12Resource> = output_sizes
++                .iter()
++                .map(|&size| {
++                    make_buf(
++                        D3D12_HEAP_TYPE_DEFAULT,
++                        size,
++                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                    )
++                })
++                .collect();
++            let readbacks: Vec<ID3D12Resource> = output_sizes
++                .iter()
++                .map(|&size| {
++                    make_buf(
++                        D3D12_HEAP_TYPE_READBACK,
++                        size,
++                        D3D12_RESOURCE_FLAG_NONE,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                    )
++                })
++                .collect();
++
++            // SAFETY: buffers remain alive through submission; each readback is mapped only after the fence.
++            unsafe {
++                multi_alloc.Reset().unwrap();
++                multi_list.Reset(&multi_alloc, Some(&p.pso)).unwrap();
++                for ((output, seed), &size) in outputs.iter().zip(&seeds).zip(&output_sizes) {
++                    multi_list.CopyBufferRegion(output, 0, seed, 0, size);
++                }
++                let to_uav: Vec<_> = outputs
++                    .iter()
++                    .map(|output| {
++                        crate::host::transition(
++                            output,
++                            D3D12_RESOURCE_STATE_COPY_DEST,
++                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                        )
++                    })
++                    .collect();
++                multi_list.ResourceBarrier(&to_uav);
++                multi_list.SetComputeRootSignature(&p.root);
++                multi_list.SetComputeRoot32BitConstants(
++                    0,
++                    constants.len() as u32,
++                    constants.as_ptr().cast(),
++                    0,
++                );
++                for (i, upload) in uploads.iter().enumerate() {
++                    multi_list.SetComputeRootShaderResourceView(
++                        1 + i as u32,
++                        upload.GetGPUVirtualAddress(),
++                    );
++                }
++                for (i, output) in outputs.iter().enumerate() {
++                    multi_list.SetComputeRootUnorderedAccessView(
++                        1 + inputs.len() as u32 + i as u32,
++                        output.GetGPUVirtualAddress(),
++                    );
++                }
++                multi_list.Dispatch(groups, 1, 1);
++                let to_copy: Vec<_> = outputs
++                    .iter()
++                    .map(|output| {
++                        crate::host::transition(
++                            output,
++                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                            D3D12_RESOURCE_STATE_COPY_SOURCE,
++                        )
++                    })
++                    .collect();
++                multi_list.ResourceBarrier(&to_copy);
++                for ((output, readback), &size) in outputs
++                    .iter()
++                    .zip(&readbacks)
++                    .zip(&output_sizes)
++                {
++                    multi_list.CopyBufferRegion(readback, 0, output, 0, size);
++                }
++                multi_list.Close().unwrap();
++                let cmd: ID3D12CommandList = windows::core::Interface::cast(&multi_list).unwrap();
++                multi_queue.ExecuteCommandLists(&[Some(cmd)]);
++                multi_fence_val += 1;
++                multi_queue.Signal(&multi_fence, multi_fence_val).unwrap();
++                while multi_fence.GetCompletedValue() < multi_fence_val {
++                    std::thread::yield_now();
++                }
++
++                readbacks
++                    .iter()
++                    .zip(output_initials)
++                    .map(|(readback, initial)| {
++                        let mut ptr = std::ptr::null_mut();
++                        readback.Map(0, None, Some(&mut ptr)).unwrap();
++                        let mut bytes = vec![0u8; initial.len()];
++                        std::ptr::copy_nonoverlapping(
++                            ptr.cast::<u8>(),
++                            bytes.as_mut_ptr(),
++                            bytes.len(),
++                        );
++                        readback.Unmap(0, None);
++                        bytes
++                    })
++                    .collect()
++            }
++        };
++
+         let run_decode = |run: &mut dyn FnMut(&Pass, &[u8], &[u32], usize) -> Vec<u8>,
+                           ib: &[u8],
+                           ib_bytes: u32,
+@@ -6592,6 +6823,7 @@ mod meshlet_bounds_tests {
+             run_decode(&mut run_pass, &valid_buf, 8, 4, 2, false, 50),
+             vec![0; 6]
+         );
++
+         // 9. POSITIONS sanitization: finite passes through; NaN, Inf, and |coord| > 1e10 map to quiet NaN.
+         let build_pos = |offset: [f32; 3], scale: [f32; 3]| -> Vec<u8> {
+             let mut b = Vec::with_capacity(40);
+@@ -6637,6 +6869,112 @@ mod meshlet_bounds_tests {
              ));
              assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
          }
@@ -497,48 +696,14 @@ index 597d6c62..bfae0e1a 100644
      }
  }
  #[cfg(test)]
-@@ -6656,8 +6809,8 @@ mod triangles_shader_tests {
-         // SAFETY: static source string and entry/target literals live for the call.
-         let res = unsafe {
-             D3DCompile(
--                TRIANGLES.as_ptr().cast(),
--                TRIANGLES.len(),
-+                source.as_ptr().cast(),
-+                source.len(),
-                 PCSTR::null(),
-                 None,
-                 None,
-@@ -6669,10 +6822,31 @@ mod triangles_shader_tests {
-                 Some(&mut errors),
-             )
-         };
--        assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
-+        if let Err(e) = res {
-+            let msg = errors
-+                .map(|b| unsafe {
-+                    let s = std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
-+                    String::from_utf8_lossy(s).into_owned()
-+                })
-+                .unwrap_or_default();
-+            panic!("{name} shader failed to compile ({e}): {msg}");
-+        }
-         let blob = code.expect("compiled DXBC blob");
-         // SAFETY: valid COM blob returned by D3DCompile.
--        assert!(unsafe { blob.GetBufferSize() } > 0);
-+        assert!(unsafe { blob.GetBufferSize() } > 0, "{name} produced empty bytecode");
-+    }
-+
-+    #[test]
-+    fn triangles_shader_hoists_transform_loads_and_compiles() {
-+        use super::TRIANGLES;
-+
-+        let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
-+        let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
-+        assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
-+        assert_eq!(before_loop.matches("tf[tw").count(), 12);
-+        assert_eq!(in_loop.matches("tf[tw").count(), 0);
-+
-+        compile_cs_5_1("rt::TRIANGLES", TRIANGLES);
-     }
+@@ -6648,8 +6986,8 @@ mod triangles_shader_tests {
+         let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
+         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
+         assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
+-        assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
+-        assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
++        assert_eq!(before_loop.matches("asfloat(uint4(tf[").count(), 3);
++        assert_eq!(in_loop.matches("tf[").count(), 0);
  
-     #[test]
+         let mut code: Option<ID3DBlob> = None;
+         let mut errors: Option<ID3DBlob> = None;

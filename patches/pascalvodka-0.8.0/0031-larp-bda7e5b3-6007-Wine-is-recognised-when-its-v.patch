@@ -5,48 +5,8 @@ Subject: [PATCH 31/35] larp bda7e5b3 (#6007): Wine is recognised when its
  version exports are hidden
 
 
-diff --git a/crates/larp-core/src/lib.rs b/crates/larp-core/src/lib.rs
-index 9526892b..277467dd 100644
---- a/crates/larp-core/src/lib.rs
-+++ b/crates/larp-core/src/lib.rs
-@@ -10,6 +10,7 @@ pub mod logging;
- pub mod pad;
- pub mod policy;
- pub mod switch;
-+pub mod wine;
- 
- pub use config::Config;
- pub use policy::{PolicyError, ensure_outside_repo};
-diff --git a/crates/larp-core/src/wine.rs b/crates/larp-core/src/wine.rs
-new file mode 100644
-index 00000000..fb5563df
---- /dev/null
-+++ b/crates/larp-core/src/wine.rs
-@@ -0,0 +1,22 @@
-+//! Runtime signals that distinguish Wine from native Windows.
-+
-+/// Wine's version exports can be hidden by compatibility-layer settings.
-+/// The path-conversion exports in `kernel32` are a separate Wine-specific
-+/// signal and remain available when `HideWineExports` hides the `ntdll`
-+/// version exports.
-+pub const fn is_wine(ntdll_version_export: bool, kernel32_path_export: bool) -> bool {
-+    ntdll_version_export || kernel32_path_export
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::is_wine;
-+
-+    #[test]
-+    fn recognizes_either_independent_wine_signal() {
-+        assert!(is_wine(true, false));
-+        assert!(is_wine(false, true));
-+        assert!(is_wine(true, true));
-+        assert!(!is_wine(false, false));
-+    }
-+}
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 51463430..842eec10 100644
+index 5c54ec33..ea60c3db 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
 @@ -14678,15 +14678,22 @@ fn whole_use_line() {
@@ -56,7 +16,7 @@ index 51463430..842eec10 100644
 -/// Whether we run under Wine (ntdll exports `wine_get_version`).
 +/// Whether we run under Wine. `HideWineExports` can hide the version exports
 +/// from `ntdll`, so also check Wine's path-conversion exports in `kernel32`.
- pub(crate) fn on_wine() -> bool {
+ pub fn on_wine() -> bool {
      static WINE: OnceLock<bool> = OnceLock::new();
      *WINE.get_or_init(|| {
          use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -71,7 +31,7 @@ index 51463430..842eec10 100644
 +            let path_export = !kernel32.is_null()
 +                && (GetProcAddress(kernel32, c"wine_get_unix_file_name".as_ptr().cast()).is_some()
 +                    || GetProcAddress(kernel32, c"wine_get_dos_file_name".as_ptr().cast()).is_some());
-+            larp_core::wine::is_wine(version_export, path_export)
++            version_export || path_export
          }
      })
  }

@@ -6,10 +6,10 @@ Subject: [PATCH 33/35] larp 54dff60f (#4195): borderless fullscreen asks Wine
 
 
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 842eec10..67916fc5 100644
+index ea60c3db..5b33f773 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -17457,6 +17457,27 @@ impl Drop for PerMonitorDpiAwareness {
+@@ -17466,6 +17466,27 @@ impl Drop for PerMonitorDpiAwareness {
      }
  }
  
@@ -37,7 +37,7 @@ index 842eec10..67916fc5 100644
  /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
  /// is one, puts back its frame, place and size. On the window's thread.
  fn switch_borderless(hwnd: HWND) {
-@@ -17468,7 +17489,8 @@ fn switch_borderless(hwnd: HWND) {
+@@ -17477,7 +17498,8 @@ fn switch_borderless(hwnd: HWND) {
      unsafe {
          if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
              hide_backdrop();
@@ -47,7 +47,7 @@ index 842eec10..67916fc5 100644
              SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
              let _ = SetWindowPlacement(hwnd, &was.placement);
              // The frame put back is drawn; clear HWND_TOPMOST if composed flip set it.
-@@ -17491,9 +17513,8 @@ fn switch_borderless(hwnd: HWND) {
+@@ -17500,9 +17522,8 @@ fn switch_borderless(hwnd: HWND) {
          }
          let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
          let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);

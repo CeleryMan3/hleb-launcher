@@ -5,6 +5,35 @@ Subject: [PATCH 24/35] larp 2b581cc9 (#6204): keep updatable ray-tracing
  structures whole on NVIDIA under Wine
 
 
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 51463430..5c54ec33 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -14679,7 +14679,7 @@ fn whole_use_line() {
+ }
+ 
+ /// Whether we run under Wine (ntdll exports `wine_get_version`).
+-pub(crate) fn on_wine() -> bool {
++pub fn on_wine() -> bool {
+     static WINE: OnceLock<bool> = OnceLock::new();
+     *WINE.get_or_init(|| {
+         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+@@ -16391,6 +16391,15 @@ impl Host {
+             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+     }
+ 
++    /// Whether the host's card is a discrete NVIDIA one.
++    pub(crate) fn is_discrete_nvidia(&self) -> bool {
++        self.adapter
++            .as_ref()
++            // SAFETY: a plain query of a live adapter.
++            .and_then(|a| unsafe { a.GetDesc1() }.ok())
++            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
++    }
++
+     /// Both of the system's memory groups for this process, in bytes: for
+     /// the card's own memory and then for the PC's memory shared with the
+     /// card, the budget, the use, what could still be reserved and what
 diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
 index d4a9a1b4..1d44aee6 100644
 --- a/crates/larp-gpu/src/rt.rs

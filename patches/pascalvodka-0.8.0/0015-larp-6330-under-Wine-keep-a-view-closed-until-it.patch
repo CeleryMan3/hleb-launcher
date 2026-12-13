@@ -5,8 +5,20 @@ Subject: [PATCH 15/35] larp/6330: under Wine, keep a view closed until its
  section is mapped
 
 
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 2dfff123..6a1f85e0 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -153,6 +153,7 @@ pub use host::{
+     set_frame_threads, window_input,
+ };
+ pub use hostmem::title_wc_heap;
++pub use host::on_wine;
+ pub use titleviews::title_memory_view;
+ /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
+ /// that maps (`unmap` false) or takes away (true) a view of title memory,
 diff --git a/crates/larp-hle/src/modules/xmem.rs b/crates/larp-hle/src/modules/xmem.rs
-index dc4f203a..2c2c02ab 100644
+index dc4f203a..3115e1d9 100644
 --- a/crates/larp-hle/src/modules/xmem.rs
 +++ b/crates/larp-hle/src/modules/xmem.rs
 @@ -708,6 +708,23 @@ fn physical() -> MutexGuard<'static, Physical> {
@@ -69,7 +81,7 @@ index dc4f203a..2c2c02ab 100644
 -    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
 -    let whole = !pool && !handle.is_null();
 -    if !whole && !pool {
-+    let reserved = pool || larp_core::wine::on_wine();
++    let reserved = pool || larp_gpu::on_wine();
 +    let mut handle = make(if reserved { SEC_RESERVE } else { SEC_COMMIT });
 +    let whole = !pool && !handle.is_null() && (!reserved || commit_whole(handle, size));
 +    if handle.is_null() && !reserved {
