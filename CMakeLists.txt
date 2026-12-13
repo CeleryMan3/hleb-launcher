@@ -42,7 +42,7 @@ endif()
 
 add_executable(hleb_launcher WIN32 src/launcher/launcher.cpp ${HLEB_GENERATED}/hleb.rc src/common/version.rc src/common/app.manifest)
 target_compile_definitions(hleb_launcher PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(hleb_launcher PRIVATE windowscodecs ole32 user32 gdi32 comdlg32 msimg32 winmm advapi32 xinput shell32 winhttp hleb_miniz)
+target_link_libraries(hleb_launcher PRIVATE windowscodecs ole32 user32 gdi32 comdlg32 msimg32 winmm advapi32 xinput shell32 winhttp pdh hleb_miniz)
 if(MSVC)
     target_compile_options(hleb_launcher PRIVATE /utf-8 /W4 $<$<CONFIG:Release>:/O2>)
 endif()

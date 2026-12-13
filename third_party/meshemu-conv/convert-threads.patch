@@ -1,8 +1,8 @@
 diff --git a/meshemu/conv/src/main.rs b/meshemu/conv/src/main.rs
-index cc59bc2..6acc3eb 100644
+index cc59bc2..ea65aaa 100644
 --- a/meshemu/conv/src/main.rs
 +++ b/meshemu/conv/src/main.rs
-@@ -153,43 +153,105 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
+@@ -153,43 +153,150 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
      })
  }
  
@@ -24,12 +24,28 @@ index cc59bc2..6acc3eb 100644
 +    }
 +}
 +
++/// `meshemu\convert-jobs.txt`: how many threads may work right now. Read again all the time, so a launcher can let
++/// the converter use the processor while the game loads and hold it back once the game is played.
++fn jobs_allowed(text: Option<&str>, jobs: usize) -> usize {
++    text.and_then(|t| t.trim().parse::<usize>().ok()).map_or(jobs, |n| n.clamp(1, jobs))
++}
++
++/// `meshemu\convert-progress.txt`: "<left> <of>", or "reading" until the list is known; for the launcher's bar.
++fn tell_progress(text: &str) {
++    let file = exe_dir().join("..").join("convert-progress.txt");
++    let new = file.with_extension("new");
++    if fs::write(&new, text).is_ok() {
++        let _ = fs::rename(&new, &file);
++    }
++}
++
  fn convert_main(dump: &Path, cache: &Path) -> Result<(), String> {
      fs::create_dir_all(cache).map_err(|e| e.to_string())?;
 -    let dxc = Dxc::load(&exe_dir())?;
 +    // One converter at a time on a cache: one that outlived its game (it finishes its list) would write the same
 +    // files. Held until this process ends; the list is read after, so what the other one made is skipped.
 +    let _lock = lock_cache(cache);
++    tell_progress("reading");
      let mut pairs: Vec<String> = fs::read_dir(dump).map_err(|e| format!("{}: {e}", dump.display()))?
          .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".pair").map(String::from))
          .collect();
@@ -43,18 +59,6 @@ index cc59bc2..6acc3eb 100644
 -            println!("skip {pair}: amplification shader");
 -            fail += 1;
 -            continue;
--        }
--        match guarded(|| convert_pair(&dxc, dump, cache, parts[0], parts[1])) {
--            Ok(line) => {
--                if !line.is_empty() {
--                    println!("{line}");
--                }
--                ok += 1;
--                if corner {
--                    match guarded(|| corner_pair(&dxc, dump, cache, cache, parts[0], parts[1])) {
--                        Ok(line) if line.is_empty() => {}
--                        Ok(line) => println!("{line}"),
--                        Err(e) => println!("FAIL corner {pair}: {e}"),
 +    // What is already made is told from one listing of the cache. Asked file by file, each start of the converter
 +    // (one for every few new pairs, while the game is played) spent seconds of many threads on thousands of old
 +    // pairs. cv11.rev: the revision the corner outputs in the cache were all checked against.
@@ -76,9 +80,42 @@ index cc59bc2..6acc3eb 100644
 +    let next = AtomicUsize::new(0);
 +    let (ok, fail) = (AtomicUsize::new(0), AtomicUsize::new(0));
 +    let load_err = Mutex::new(None);
++    let jobs = jobs.max(1);
++    let workers = jobs.min(pairs.len());
++    let jobs_file = exe_dir().join("..").join("convert-jobs.txt");
++    let read_jobs = || jobs_allowed(fs::read_to_string(&jobs_file).ok().as_deref(), jobs);
++    let allowed = AtomicUsize::new(read_jobs());
++    let (finished, gone) = (AtomicUsize::new(0), AtomicUsize::new(0));
++    struct Gone<'a>(&'a AtomicUsize);
++    impl Drop for Gone<'_> {
++        fn drop(&mut self) {
++            self.0.fetch_add(1, Ordering::Release);
+         }
+-        match guarded(|| convert_pair(&dxc, dump, cache, parts[0], parts[1])) {
+-            Ok(line) => {
+-                if !line.is_empty() {
+-                    println!("{line}");
+-                }
+-                ok += 1;
+-                if corner {
+-                    match guarded(|| corner_pair(&dxc, dump, cache, cache, parts[0], parts[1])) {
+-                        Ok(line) if line.is_empty() => {}
+-                        Ok(line) => println!("{line}"),
+-                        Err(e) => println!("FAIL corner {pair}: {e}"),
++    }
 +    std::thread::scope(|s| {
-+        for _ in 0..jobs.max(1).min(pairs.len().max(1)) {
-+            s.spawn(|| {
++        s.spawn(|| {
++            while gone.load(Ordering::Acquire) < workers {
++                tell_progress(&format!("{} {}", pairs.len() - finished.load(Ordering::Relaxed).min(pairs.len()), pairs.len()));
++                std::thread::sleep(std::time::Duration::from_millis(250));
++                allowed.store(read_jobs(), Ordering::Relaxed);
++            }
++        });
++        let (next, allowed, finished, gone, pairs, ok, fail, load_err) = (&next, &allowed, &finished, &gone, &pairs, &ok, &fail, &load_err);
++        for worker in 0..workers {
++            s.spawn(move || {
++                let _gone = Gone(gone);
++                let mut taken = false;
 +                let dxc = match Dxc::load(&exe_dir()) {
 +                    Ok(d) => d,
 +                    Err(e) => {
@@ -87,6 +124,12 @@ index cc59bc2..6acc3eb 100644
 +                    }
 +                };
 +                loop {
++                    if std::mem::replace(&mut taken, true) {
++                        finished.fetch_add(1, Ordering::Relaxed);
++                    }
++                    while worker >= allowed.load(Ordering::Relaxed) && next.load(Ordering::Relaxed) < pairs.len() {
++                        std::thread::sleep(std::time::Duration::from_millis(100));
++                    }
 +                    let Some(pair) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) else { return };
 +                    let parts: Vec<&str> = pair.split('_').collect();
 +                    if parts.len() > 2 {
@@ -122,6 +165,7 @@ index cc59bc2..6acc3eb 100644
 +            });
          }
 +    });
++    tell_progress(&format!("0 {}", pairs.len()));
 +    if let Some(e) = load_err.lock().unwrap().take() {
 +        return Err(e);
 +    }
@@ -133,3 +177,21 @@ index cc59bc2..6acc3eb 100644
      println!("{ok} converted, {fail} failed");
      Ok(())
  }
+@@ -704,3 +811,17 @@ fn main() {
+         std::process::exit(2);
+     }
+ }
++
++#[cfg(test)]
++mod pace_tests {
++    use super::jobs_allowed;
++
++    #[test]
++    fn the_threads_allowed_follow_the_file() {
++        assert_eq!(jobs_allowed(None, 12), 12);
++        assert_eq!(jobs_allowed(Some("2\r\n"), 12), 2);
++        assert_eq!(jobs_allowed(Some("0"), 12), 1, "never stopped for good");
++        assert_eq!(jobs_allowed(Some("99"), 12), 12);
++        assert_eq!(jobs_allowed(Some("junk"), 12), 12);
++    }
++}

@@ -14,7 +14,7 @@
 //   4. Lighter world: when the ladder can do no more (the CPU is the limit, or the lightest rung still
 //      misses), up to two steps of what the runtime offers beyond the picture size: fewer people and
 //      cars and a shorter draw distance (Vodka; draw distance only on PascalVODKA), less ray tracing (Gimzzy). Each step is measured like a
-//      rung: one that gains under 5% is undone and not tried again.
+//      rung: one that gains nothing worth it (5%, clear of chance: GainOf) is undone and not tried again.
 //   5. Once settled: the frame-rate cap the measured lows can hold (60, 40 on 120/240 Hz, else 30).
 #pragma once
 
@@ -219,11 +219,26 @@ namespace autoopt
     }
 
     // --- 3. Measuring: the emulator's frame-rate line -----------------------------------------------
+    // meshemu\convert-progress.txt: "<left> <of>", "reading" while it makes its list, anything else: not busy.
+    struct ConverterProgress { bool busy = false; long long left = 0, of = 0; };
+    inline ConverterProgress ReadConverterProgress(const std::string& text)
+    {
+        ConverterProgress p;
+        if (text.rfind("reading", 0) == 0)
+            p.busy = true;
+        else if (std::sscanf(text.c_str(), "%lld %lld", &p.left, &p.of) == 2 && p.left > 0 && p.of >= p.left)
+            p.busy = true;
+        else
+            p.left = p.of = 0;
+        return p;
+    }
+
     // "41.2 fps, 24.3 ms/frame (6.1 ms preparing: copies ...; 21.0 ms on the GPU; ...), 3120 draws/frame;
     //  dropped per frame: 0 without a host pipeline (0 being made), ...; the card about 97% busy"
     struct Interval
     {
         double fps = 0, frameMs = 0, prepMs = 0, gpuMs = 0, draws = 0, dropped = 0, making = 0, busy = -1;
+        double copyMB = std::nan("");   // copied to the card, MB a frame
         // Whether the line says how long the card worked: larp / Gimzzy write "0.0 ms on the GPU"
         // unless their card timers are on (LARP_CARD_TIMES, which costs frame time).
         // A few tenths of a ms against a 60 ms frame (seen in Gimzzy's logs) is not the card's frame time.
@@ -275,6 +290,8 @@ namespace autoopt
         v.prepMs = NumberBefore(s, " ms preparing", fpsAt);
         v.gpuMs = NumberBefore(s, " ms on the GPU", fpsAt);
         v.draws = NumberBefore(s, " draws/frame", fpsAt);
+        if (const auto at = s.find("preparing: copies ", fpsAt); at != std::string::npos)
+            v.copyMB = NumberBefore(s, " MB; ", at);
         v.dropped = NumberBefore(s, " without a host pipeline", fpsAt);
         v.making = NumberBefore(s, " being made", fpsAt);
         if (std::isnan(v.making))
@@ -307,6 +324,7 @@ namespace autoopt
         double medianBusy = 0;      // how long the card worked, % of the frame (0: not known)
         double gpuBoundShare = 0;   // share of lines where the card was the limit
         bool gpuKnown = false;      // some line said how long the card worked
+        double noise = 0;           // how far the typical rate may be off by chance, as a share of it
         bool memoryCrash = false;   // the log ended on a lost device or out of memory
         bool valid() const { return intervals >= kMinIntervals; }
     };
@@ -316,6 +334,29 @@ namespace autoopt
         if (v.busy >= 0)
             return v.busy >= 90;
         return v.frameMs > 0 && v.gpuMs >= 0.85 * v.frameMs;
+    }
+
+    // Lines next to each other are one street: they say the same thing twice. The spread is taken between
+    // half-minute blocks instead (standard error of their mean, as a share of the rate).
+    inline double NoiseOf(const std::vector<double>& fpsInOrder)
+    {
+        constexpr std::size_t kBlock = 6;
+        std::vector<double> blocks;
+        for (std::size_t i = 0; i + kBlock <= fpsInOrder.size(); i += kBlock)
+        {
+            double sum = 0;
+            for (std::size_t k = 0; k < kBlock; ++k)
+                sum += fpsInOrder[i + k];
+            blocks.push_back(sum / kBlock);
+        }
+        if (blocks.size() < 3)
+            return 0;
+        double mean = 0, var = 0;
+        for (double b : blocks)
+            mean += b / static_cast<double>(blocks.size());
+        for (double b : blocks)
+            var += (b - mean) * (b - mean) / static_cast<double>(blocks.size() - 1);
+        return mean > 0 ? std::sqrt(var / static_cast<double>(blocks.size())) / mean : 0;
     }
 
     inline Session Summarize(const std::vector<Interval>& all, bool memoryCrash)
@@ -337,6 +378,7 @@ namespace autoopt
         s.intervals = static_cast<int>(fps.size());
         if (fps.empty())
             return s;
+        s.noise = NoiseOf(fps);
         std::sort(fps.begin(), fps.end());
         std::sort(busy.begin(), busy.end());
         if (!busy.empty())
@@ -362,6 +404,43 @@ namespace autoopt
         // "memory allocation of 123 bytes failed" (Rust's allocation failure).
         const auto at = line.find("memory allocation of ");
         return at != std::string::npos && line.find(" bytes failed", at) != std::string::npos;
+    }
+
+    // Did a change help? One session says so only when the gain stands clear of chance (twice the spread of the
+    // two sessions, play differs from one to the next); else the same settings are measured again, three sessions
+    // at most, and their mean decides. Worth keeping: 5% on the typical rate, or 10% on the slow stretches with
+    // the typical rate not worse.
+    enum class Gain { Yes, No, Unsure };
+    constexpr double kWorth = 0.05, kWorthLow = 0.10;
+    constexpr int kMostTries = 3;
+    struct Trial
+    {
+        int tries = 0;          // sessions measured at the new settings
+        double sumMedian = 0, sumLow = 0, sumNoise2 = 0;
+        void Add(const Session& m)
+        {
+            ++tries;
+            sumMedian += m.medianFps;
+            sumLow += m.lowFps;
+            sumNoise2 += m.noise * m.noise;
+        }
+        double Median() const { return tries ? sumMedian / tries : 0; }
+        double Low() const { return tries ? sumLow / tries : 0; }
+    };
+    inline Gain GainOf(double before, double lowBefore, double noiseBefore, const Trial& t)
+    {
+        if (before <= 0 || t.tries == 0)
+            return Gain::Unsure;
+        const double gain = t.Median() / before - 1;
+        const double lowGain = lowBefore > 0 ? t.Low() / lowBefore - 1 : 0;
+        const double doubt = 2 * std::sqrt(noiseBefore * noiseBefore + t.sumNoise2 / (t.tries * t.tries));
+        if (gain - doubt >= kWorth - 1e-9 || (gain >= 0 && lowGain - doubt >= kWorthLow))
+            return Gain::Yes;
+        if (gain + doubt < kWorth && lowGain - doubt < kWorthLow)
+            return Gain::No;
+        if (t.tries < kMostTries)
+            return Gain::Unsure;
+        return gain >= kWorth || (gain >= 0 && lowGain >= kWorthLow) ? Gain::Yes : Gain::No;
     }
 
     // The log's last lines kept while reading it (a crash ends the log).
@@ -393,6 +472,8 @@ namespace autoopt
         int extraFail = kMaxExtra + 1;  // the lowest step that gained nothing: not tried again
         int extraFrom = -1;        // the step left by the last extra step, to see what it gained
         double extraFromMedian = 0;
+        double fromLow = 0, fromNoise = 0;  // the slow stretches and the spread measured before the last step (either kind)
+        Trial trial;               // the sessions at the settings after it
         bool extraCpu = false;     // the extra steps were taken because the CPU is the limit
         int target = 0;            // the rate aimed at, lowered when the card's own proved out of reach (0: the card's)
         double heldLow = 0;        // out of reach or CPU-limited: the slow stretches when the search ended (the rate pinned from it)
@@ -456,6 +537,8 @@ namespace autoopt
         s.extraFail = kMaxExtra + 1;
         s.stepFrom = s.extraFrom = -1;
         s.stepFromMedian = s.extraFromMedian = 0;
+        s.fromLow = s.fromNoise = 0;
+        s.trial = Trial{};
         s.settledMisses = 0;
         s.heldLow = 0;
         s.cap = 60;
@@ -466,6 +549,13 @@ namespace autoopt
 
     // The real rate slow stretches of `low` can hold, at one of the runner's caps (20 is the lowest).
     inline int PinFor(double low) { return low >= 57 ? 60 : low >= 37 ? 40 : low >= 27 ? 30 : 20; }
+
+    inline void Baseline(State& s, const Session& m)
+    {
+        s.fromLow = m.lowFps;
+        s.fromNoise = m.noise;
+        s.trial = Trial{};
+    }
 
     // One session's lesson. `target`: the frame rate to hold (30). `maxExtra`: the lighter-world steps
     // the runtime offers (0: none, the ladder alone).
@@ -516,6 +606,7 @@ namespace autoopt
             note << why;
             s.extraFrom = s.extra;
             s.extraFromMedian = baseline;
+            Baseline(s, m);
             s.extraCpu = cpu;
             ++s.extra;
             s.phase = Phase::Searching;
@@ -525,17 +616,30 @@ namespace autoopt
             return true;
         };
 
-        // The last lighter-world step, measured the same way as a rung: under 5% gained and still short of
-        // the target, it is undone and not tried again.
+        // Too close to call: nothing moves, the same settings once more.
+        auto again = [&] {
+            note << "not clear yet whether the last change helped, measuring again (" << s.trial.tries << " of " << kMostTries << ")";
+            s.lastNote = note.str();
+            return s;
+        };
+
+        // The last lighter-world step, measured the same way as a rung: nothing worth it gained (GainOf) and still
+        // short of the target, it is undone and not tried again.
         {
             const int from = s.extraFrom;
             const double fromMedian = s.extraFromMedian;
+            const bool asked = from >= 0 && from < s.extra && fromMedian > 0 && !pass;
+            if (asked)
+                s.trial.Add(m);
+            const Gain got = asked ? GainOf(fromMedian, s.fromLow, s.fromNoise, s.trial) : Gain::Yes;
+            if (got == Gain::Unsure)
+                return again();
             s.extraFrom = -1;
             s.extraFromMedian = 0;
-            if (from >= 0 && from < s.extra && fromMedian > 0 && !pass && m.medianFps < fromMedian * 1.05)
+            if (got == Gain::No)
             {
                 char gain[64];
-                std::snprintf(gain, sizeof(gain), "%+.0f%%", 100.0 * (m.medianFps / fromMedian - 1.0));
+                std::snprintf(gain, sizeof(gain), "%+.0f%%", 100.0 * (s.trial.Median() / fromMedian - 1.0));
                 note << "the lighter world (step " << s.extra << ") gained " << gain << ": undone";
                 s.extraFail = s.extra;
                 s.extra = from;
@@ -546,17 +650,23 @@ namespace autoopt
             }
         }
 
-        // The last step down, measured: still short of the target and under 5% faster than before it means
+        // The last step down, measured: still short of the target and not faster than before (GainOf) means
         // the card was not what held the frame rate back (the CPU or the emulation was). The better picture
         // comes back and the ladder stops; no card timers are needed for this.
         const int stepFrom = s.stepFrom;
         const double stepFromMedian = s.stepFromMedian;
+        const bool stepAsked = stepFrom > s.rung && stepFromMedian > 0 && !pass;
+        if (stepAsked)
+            s.trial.Add(m);
+        const Gain stepGain = stepAsked ? GainOf(stepFromMedian, s.fromLow, s.fromNoise, s.trial) : Gain::Yes;
+        if (stepGain == Gain::Unsure)
+            return again();
         s.stepFrom = -1;
         s.stepFromMedian = 0;
-        if (stepFrom > s.rung && stepFromMedian > 0 && !pass && m.medianFps < stepFromMedian * 1.05)
+        if (stepGain == Gain::No)
         {
             char gain[64];
-            std::snprintf(gain, sizeof(gain), "%+.0f%%", 100.0 * (m.medianFps / stepFromMedian - 1.0));
+            std::snprintf(gain, sizeof(gain), "%+.0f%%", 100.0 * (s.trial.Median() / stepFromMedian - 1.0));
             note << "the lighter settings gained " << gain << ": limited by the CPU / emulation, not the card; back to " << kLadder[stepFrom].name;
             s.lowestFail = std::min(s.lowestFail, s.rung);
             s.rung = stepFrom;
@@ -647,6 +757,7 @@ namespace autoopt
             {
                 s.stepFrom = s.rung;
                 s.stepFromMedian = m.medianFps;
+                Baseline(s, m);
                 s.rung = kLastSeriesS;
                 s.phase = Phase::Searching;
                 note << "limited by the CPU, not the card: trying Series S (less for the CPU to prepare)";
@@ -674,6 +785,7 @@ namespace autoopt
         }
         s.stepFrom = s.rung;
         s.stepFromMedian = m.medianFps;
+        Baseline(s, m);
         --s.rung;
         if (s.rung <= s.bestPass)
         {
@@ -769,6 +881,9 @@ namespace autoopt
           << "extra_fail=" << s.extraFail << "\n"
           << "extra_from=" << s.extraFrom << "\n"
           << "extra_from_median=" << s.extraFromMedian << "\n"
+          << "from_low=" << s.fromLow << "\n"
+          << "from_noise=" << s.fromNoise << "\n"
+          << "trial=" << s.trial.tries << " " << s.trial.sumMedian << " " << s.trial.sumLow << " " << s.trial.sumNoise2 << "\n"
           << "extra_cpu=" << (s.extraCpu ? 1 : 0) << "\n"
           << "target=" << s.target << "\n"
           << "held_low=" << s.heldLow << "\n"
@@ -812,6 +927,11 @@ namespace autoopt
         s.extraFail = std::clamp(i("extra_fail", kMaxExtra + 1), 1, kMaxExtra + 1);
         s.extraFrom = std::clamp(i("extra_from", -1), -1, kMaxExtra);
         s.extraFromMedian = f("extra_from_median");
+        s.fromLow = f("from_low");
+        s.fromNoise = f("from_noise");
+        std::istringstream trial(kv["trial"]);
+        if (!(trial >> s.trial.tries >> s.trial.sumMedian >> s.trial.sumLow >> s.trial.sumNoise2))
+            s.trial = Trial{};
         s.extraCpu = i("extra_cpu", 0) != 0;
         s.target = std::clamp(i("target", 0), 0, 60);
         s.heldLow = f("held_low");

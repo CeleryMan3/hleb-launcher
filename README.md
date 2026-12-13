@@ -32,6 +32,8 @@ The first start prepares shaders and takes a while. After each session, Hleb adj
 - **Installs and updates emulators.** Settings → Emulator downloads each one's newest release from its own page, checks it and replaces the old version. No git or build tools. Your saves, settings, key bindings and shader cache stay.
 - **Keeps your saves apart.** Settings → Save game switches between your own progress and a 100% save. Switching never deletes either one. Your saves are backed up before a start, the last five kept.
 - **Helps when something breaks.** Each message says what happened in plain words and has a button that fixes it or takes you there. Settings → Logs lists your last sessions with their frame rate, copies the latest logs so you can paste them in a chat (**Copy logs**, also in the crash message), and saves a report zip for a bug report: no saves, no game files, your user name removed.
+- **Says what limits your FPS.** While you play, Hleb measures the processor, the graphics card, video memory and the drive with Windows' own counters (no administrator rights). Settings → Performance then shows what held the frame rate back, how sure it is, and what to do about it. The measurements stay in `Content\logs\diagnostics` and go into the report zip.
+- **Finds what the card spends its time on.** On a GTX 10 card, Hleb times one play session by itself: how many milliseconds of a frame go into trees, shadows, people, buildings and the rest. Nothing to press. Settings → Performance also says if the PC's memory runs slower than it can, or if the game is on a hard disk.
 - **Keyboard and mouse, or a controller.** Both work in the launcher and in the game. English, French, Russian, Italian, Spanish and German.
 
 ## Emulators

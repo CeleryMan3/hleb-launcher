@@ -34,7 +34,8 @@ static Session Steady(int n, double fps, int slow, double lowFps, bool card)
     for (int i = 0; i < n; ++i)
     {
         Interval x;
-        x.fps = i < slow ? lowFps : fps;
+        // The slow lines evenly through the session: the same play all along.
+        x.fps = (i + 1) * slow / n != i * slow / n ? lowFps : fps;
         x.frameMs = 1000.0 / x.fps;
         x.gpuMs = card ? x.frameMs * 0.95 : x.frameMs * 0.4;
         x.draws = 3000;
@@ -42,6 +43,17 @@ static Session Steady(int n, double fps, int slow, double lowFps, bool card)
         v.push_back(x);
     }
     return Summarize(v, false);
+}
+
+// The same session played again while its gain is too close to call (three at most, GainOf).
+static State Decided(State s, const Session& m, int target, int hz, int extra = 0)
+{
+    int played = 0;
+    do
+        s = Learn(s, m, target, hz, extra);
+    while (s.lastNote.find("not clear yet") != std::string::npos && ++played < 5);
+    CHECK(played < kMostTries);
+    return s;
 }
 
 int main()
@@ -207,7 +219,7 @@ int main()
         State s = Fresh(h, "fp");
         s = Learn(s, Steady(60, 24, 6, 18, false), 30, 60);
         CHECK(s.rung == kLastSeriesS);
-        s = Learn(s, Steady(60, 25, 6, 19, false), 30, 60);
+        s = Decided(s, Steady(60, 25, 6, 19, false), 30, 60);
         CHECK(s.rung == 5 && s.phase == Phase::CpuLimited && s.cap == 30);
         // Series S at the start and CPU-bound: stops there.
         State t = Fresh(h, "fp");
@@ -318,11 +330,11 @@ int main()
         State s = Fresh(h, "fp");
         s = Learn(s, Steady(60, 24, 6, 18, false), 30, 60, 2);
         CHECK(s.rung == kLastSeriesS && s.extra == 0);
-        s = Learn(s, Steady(60, 25, 6, 19, false), 30, 60, 2);   // Series S +4%: back to X, extra step 1
+        s = Decided(s, Steady(60, 25, 6, 19, false), 30, 60, 2);   // Series S +4%: back to X, extra step 1
         CHECK(s.rung == 5 && s.extra == 1 && s.extraFrom == 0 && s.phase == Phase::Searching && s.cap == 60);
-        s = Learn(s, Steady(60, 27, 6, 22, false), 30, 60, 2);   // +12% from 24: kept, still short: step 2
+        s = Decided(s, Steady(60, 27, 6, 22, false), 30, 60, 2);   // +12% from 24: kept, still short: step 2
         CHECK(s.extra == 2 && s.extraFrom == 1 && s.phase == Phase::Searching);
-        s = Learn(s, Steady(60, 27.5, 6, 22, false), 30, 60, 2); // +2%: undone
+        s = Decided(s, Steady(60, 27.5, 6, 22, false), 30, 60, 2); // +2%: undone
         CHECK(s.extra == 1 && s.extraFail == 2 && s.phase == Phase::CpuLimited && s.cap == 30);
         s = Learn(s, Steady(60, 27, 6, 22, false), 30, 60, 2);   // still short: nothing left to try
         CHECK(s.extra == 1 && s.phase == Phase::CpuLimited);
@@ -595,6 +607,63 @@ int main()
         State s = LearnForCard(Fresh(rtx, "x"), capped(60), rtx);
         s = LearnForCard(s, Steady(60, 48, 6, 44, true), rtx);
         CHECK(s.rung == 5 && s.phase == Phase::Settled);
+    }
+
+    // Did a change help: clear gains and clear misses at once, close ones measured again, three sessions at most.
+    {
+        const auto session = [](double median, double low, double noise) {
+            Session m;
+            m.intervals = 60;
+            m.medianFps = median, m.lowFps = low, m.noise = noise;
+            m.medianBusy = 97, m.gpuBoundShare = 1, m.gpuKnown = true;
+            return m;
+        };
+        const auto gain = [&](double after, double low, double noise) {
+            Trial t;
+            t.Add(session(after, low, noise));
+            return GainOf(20, 14, noise, t);
+        };
+        CHECK(gain(24, 16, 0.02) == Gain::Yes);
+        CHECK(gain(20, 14, 0.01) == Gain::No);
+        CHECK(gain(21, 14, 0.03) == Gain::Unsure);     // +5%, the play itself varies as much
+        CHECK(gain(20.2, 17, 0.02) == Gain::Yes);      // the slow stretches gained 21%
+        CHECK(gain(19, 17, 0.02) != Gain::Yes);        // but not at the cost of the typical rate
+        Trial three;
+        for (int i = 0; i < 3; ++i)
+            three.Add(session(20.4, 14, 0.06));
+        CHECK(GainOf(20, 14, 0.06, three) == Gain::No);   // never undecided for ever
+
+        Hardware card;
+        card.vramMB = 8192;
+        card.caps = Turing();
+        State s = Learn(Fresh(card, "x"), session(20, 14, 0.05), 30, 60);
+        CHECK(s.rung == 1 && s.stepFrom == 2);
+        s = Learn(Load(Save(s)), session(21.2, 14.5, 0.05), 30, 60);
+        CHECK(s.rung == 1 && s.stepFrom == 2 && s.trial.tries == 1);   // same settings again
+        s = Learn(Load(Save(s)), session(20.6, 14.2, 0.05), 30, 60);
+        CHECK(s.trial.tries == 2 && s.rung == 1);
+        s = Learn(Load(Save(s)), session(20.2, 14.1, 0.05), 30, 60);
+        CHECK(s.rung == 2 && s.phase == Phase::CpuLimited);            // three sessions, +3%: the picture comes back
+        // A short session in between says nothing and costs no try.
+        State u = Learn(Fresh(card, "x"), session(20, 14, 0.05), 30, 60);
+        Session brief = session(21, 14, 0.05);
+        brief.intervals = 5;
+        CHECK(Learn(u, brief, 30, 60).trial.tries == 0 && Learn(u, brief, 30, 60).stepFrom == 2);
+
+        // The spread between half-minutes: none in an even session, seen in an uneven one.
+        CHECK(Steady(60, 30, 0, 0, true).noise < 1e-9);
+        std::vector<Interval> uneven(60);
+        for (std::size_t i = 0; i < uneven.size(); ++i)
+            uneven[i].fps = i < 30 ? 15 : 30, uneven[i].frameMs = 1000 / uneven[i].fps, uneven[i].draws = 3000;
+        CHECK(Summarize(uneven, false).noise > 0.05);
+    }
+
+    {
+        // The mesh converter's progress file.
+        CHECK(ReadConverterProgress("reading").busy && ReadConverterProgress("reading").left == 0);
+        CHECK(ReadConverterProgress("1477 1684").busy && ReadConverterProgress("1477 1684").left == 1477 && ReadConverterProgress("1477 1684").of == 1684);
+        CHECK(!ReadConverterProgress("0 1684").busy && !ReadConverterProgress("").busy && !ReadConverterProgress("x y").busy);
+        CHECK(!ReadConverterProgress("9 3").busy && ReadConverterProgress("9 3").left == 0);
     }
 
     std::printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);

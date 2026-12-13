@@ -201,6 +201,8 @@
     // Which runtime wrote the full log (Logs or Debug on): Content\logs\<log>.runtime.
     fs::path RunLogRuntimeFile() { return g_content / L"logs" / (std::wstring(RunLogName()) + L".runtime"); }
 
+    // The last settings a whole session of play ran on without running out of memory, beside the current ones.
+    fs::path AutoGoodFile() { return AutoStateFile().replace_extension(L".good.ini"); }
     void SaveAutoState()
     {
         WriteWhole(AutoStateFile(), autoopt::Save(g_opt));
@@ -215,6 +217,17 @@
             std::ifstream in(AutoStateFile(), std::ios::binary);
             const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             g_opt = autoopt::Load(text);
+            // The file lost or unreadable: the last settings that worked, if they are for this PC, emulator and game.
+            if (g_opt.rung < 0)
+            {
+                std::ifstream good(AutoGoodFile(), std::ios::binary);
+                const autoopt::State kept = autoopt::Load(std::string((std::istreambuf_iterator<char>(good)), std::istreambuf_iterator<char>()));
+                if (kept.rung >= 0 && kept.fingerprint == Fingerprint())
+                {
+                    g_opt = kept;
+                    LayerLog(L"auto: settings file unreadable, back to the last ones that worked");
+                }
+            }
         }
         // New PC, card, runner or game: start again from the card's memory. The log from before the change
         // is not learnt from. A new driver keeps the settings and measures again. Under Wine the driver
@@ -289,6 +302,8 @@
             crash = crash || autoopt::IsMemoryCrashLine(line);
         const autoopt::Session session = autoopt::Summarize(lines, crash);
         const int before = g_opt.rung;
+        if (session.valid() && !session.memoryCrash)
+            WriteWhole(AutoGoodFile(), autoopt::Save(g_opt));
         g_opt = autoopt::LearnForCard(g_opt, session, g_hw, ExtraStepsOffered());
         g_opt.lastLog = stamp;
         SaveAutoState();
@@ -558,6 +573,10 @@
             vars.push_back(L"LARP_AMBIENT_LIVE=" + (bin / L"ambient-live.txt").wstring());
         vars.push_back(L"LARP_SKIP_PIPELINES=f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0");
         vars.push_back(L"LARP_SKIP_SHADOW_MESH=far");
+        // The list of pipelines already made lets the runner pass over a mesh pipeline its converter then leaves
+        // empty: black or missing models on a GTX 1080 Ti (null-pointer-it/vodka-gtx10). Costs about 10 s a start.
+        if (GetEnvironmentVariableW(L"HLEB_PRETEND_GPU", nullptr, 0) == 0)
+            vars.push_back(L"LARP_WARM_MANIFEST=0");
         // Frame generation, when it is on: the HUD drawn on top, not smeared; a fast turn (8 degrees) shows the real frame.
         vars.push_back(L"LARP_FG_HUDLESS=1");
         vars.push_back(L"LARP_FG_TURN_RESET=8");
@@ -800,6 +819,7 @@
         { L"LARP_DRAW_SCALE", "draw_scale" },
         { L"LARP_CROWD_DENSITY", "crowd_density" },
         { L"LARP_TRAFFIC_DENSITY", "traffic_density" },
+        { L"LARP_SHADOW_FAR_EVERY", "far_shadows" },   // the comparison test only
     };
 
     // Moves the optimizer's picture settings from the variables into settings.ini, for each key the file

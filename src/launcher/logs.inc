@@ -12,7 +12,7 @@
     {
         if (g_logs || g_debug)
             return LogsDir() / RunLogName();
-        return g_auto ? PerfLogFile() : LogsDir() / (L"play-" + ActiveRuntime() + L".log");
+        return g_auto && !NotForAuto() ? PerfLogFile() : LogsDir() / (L"play-" + ActiveRuntime() + L".log");
     }
 
     std::string TailOf(const fs::path& p, std::uintmax_t most)
@@ -270,6 +270,20 @@
         add("report.txt", Narrow(PcSummary()));
         for (const auto& e : fs::directory_iterator(LogsDir(), ec))
             addFile("logs/", e.path());
+        // The last three performance measurements.
+        std::vector<fs::path> runs;
+        for (const auto& e : fs::directory_iterator(diagrun::Dir(), ec))
+            if (e.path().extension() == L".json")
+                runs.push_back(e.path());
+        std::sort(runs.rbegin(), runs.rend());
+        for (const auto& e : fs::directory_iterator(diagrun::Dir(), ec))
+            if (e.path().filename().wstring().rfind(L"compare-", 0) == 0)
+                addFile("performance/", e.path());
+        for (std::size_t i = 0; i < runs.size() && i < 3; ++i)
+        {
+            addFile("performance/", runs[i]);
+            addFile("performance/", fs::path(runs[i]).replace_extension(L".csv"));
+        }
         const fs::path data = g_content / L"data" / kTitleId;
         for (const wchar_t* f : { L"crashes.log", L"settings.ini", L"menu_style.ini" })
             addFile("game/", data / f);
@@ -392,6 +406,16 @@
         };
         for (const fs::path& p : { g_content / L"options.ini", AutoStateFileOf(ActiveRuntime()), LogsDir() / L"Hleb-Launcher.log", g_content / L"data" / kTitleId / L"crashes.log" })
             add(p, TailOf(p, 32 << 10));
+        fs::path run;
+        for (const auto& e : fs::directory_iterator(diagrun::Dir(), ec))
+            if (e.path().extension() == L".json" && e.path().filename().wstring()[0] == L'2' && e.path() > run)   // "2026-..": a session
+                run = e.path();
+        if (!run.empty())
+            add(run, TailOf(run, 64 << 10));
+        if (const fs::path timed = diagrun::TimedFile(ActiveRuntime()); fs::exists(timed, ec))
+            add(timed, TailOf(timed, 16 << 10));
+        if (const fs::path table = comparing::Report(ActiveRuntime()); fs::exists(table, ec))
+            add(table, TailOf(table, 16 << 10));
         if (!newest.empty())
             add(newest, StartAndEnd(newest));
         s = WithoutUser(std::move(s));
@@ -421,6 +445,8 @@
             FILETIME made{}, gone{}, k{}, u{};
             const fs::path log = SessionLogFile();
             FollowGame(g_runner);
+            diagrun::Stop();
+            comparing::PutBack();
             DWORD code = 0;
             GetExitCodeProcess(g_runner, &code);
             GetProcessTimes(g_runner, &made, &gone, &k, &u);
@@ -429,6 +455,7 @@
             CloseHandle(g_runner);
             g_runner = nullptr;
             const GameEnd end = RecordSession(log, code, minutes);
+            g_test = -1;
             if (code == 199)
             {
                 // Another Hleb may have changed the choices while the game ran.

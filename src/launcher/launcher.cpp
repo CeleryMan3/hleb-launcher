@@ -27,6 +27,9 @@
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <winioctl.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <psapi.h>
 #include "../common/version.h"
 #include <wrl/client.h>
 
@@ -48,8 +51,12 @@
 #include <vector>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <memory>
 #include "optimizer_core.hpp"
+#include "compare_core.hpp"
+#include "diagnose_core.hpp"
+#include "pcparts.hpp"
 #include "../../third_party/miniz/miniz.h"
 
 namespace
@@ -793,6 +800,8 @@ namespace
     bool g_mods = true;                     // launcher.ini mods=: off gives the emulator LARP_NO_MODS
     std::wstring g_driverTold;              // the old NVIDIA driver already warned about (optimizer.inc, OldDriverAllowsStart)
     bool g_debug = false;                   // debug mode: the full performance panel (profiler) and the log file
+    extern bool g_compare, g_compareCity;   // compare.inc: the comparison test and its place
+    extern int g_timer;                     // compare.inc: 1 the card's work is timed, 2 the GTX 10 converter
     bool g_logs = false;                    // Content\logs\game.log written (Settings > Logs; off: only its frame-rate lines and errors)
     void LayerLog(const std::wstring& text);   // Content\logs\Hleb-Launcher.log
     std::wstring g_rate = L"60";            // options.ini frame_rate
@@ -849,6 +858,12 @@ namespace
                 g_logs = line.find("on") != std::string::npos;
             else if (line.rfind("mods=", 0) == 0)
                 g_mods = line.find("off") == std::string::npos;
+            else if (line.rfind("converter_timer=", 0) == 0)
+                g_timer = line.find("card") != std::string::npos ? 1 : line.find("=on") != std::string::npos ? 2 : 0;
+            else if (line.rfind("compare=", 0) == 0)
+                g_compare = line.find("on") != std::string::npos;
+            else if (line.rfind("compare_place=", 0) == 0)
+                g_compareCity = line.find("city") != std::string::npos;
             else if (line.rfind("driver_told=", 0) == 0)
                 g_driverTold = Widen(line.substr(12));
             else if (line.rfind("debug=", 0) == 0)
@@ -876,6 +891,12 @@ namespace
         out << "logs=" << (g_logs ? "on" : "off") << "\n";
         out << "mods=" << (g_mods ? "on" : "off") << "\n";
         out << "debug=" << (g_debug ? "on" : "off") << "\n";
+        if (g_timer)
+            out << "converter_timer=" << (g_timer == 1 ? "card" : "on") << "\n";
+        if (g_compare)
+            out << "compare=on\n";
+        if (g_compareCity)
+            out << "compare_place=city\n";
         if (!g_driverTold.empty())
             out << "driver_told=" << Narrow(g_driverTold) << "\n";
         WriteWhole(PrefsFile(), out.str());
@@ -1463,6 +1484,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
 #include "optimizer.inc"
 #include "saveslots.inc"
 #include "emuupdate.inc"
+#include "compare.inc"
+#include "diagnostics.inc"
 #include "logs.inc"
 
     void ShowGame()
@@ -1540,8 +1563,11 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             g_status = T(L"Install the NVIDIA driver, then press Play.", L"Installez le pilote NVIDIA, puis appuyez sur Jouer.");
             return false;
         }
+        comparing::PutBack();   // before anything reads settings.ini
         if (g_auto)
             AutoBeforeLaunch();   // learn from the last session, then mode and cap (before options.ini)
+        comparing::Choose();
+        g_timedOnce = diagrun::TimeThisOne();
         WriteOptions();
         const fs::path content = g_content, bin = BinDir();
         const fs::path runner = RunnerPath(), title = GameDir() / kGameExe;
@@ -1618,8 +1644,11 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             vars.push_back(P + L"NO_MODS=1");
         // Logs off: only errors are even formatted (a little less work per frame).
         // The runner's frame-rate line too (every 5 s): Auto-optimize and Settings > Logs read it.
+        // The card timer: the emulator's own sums by program, ms a frame (up to 1000 of them in one line).
+        if (CardTimed())
+            vars.push_back(P + L"CARD_TIMES=1000");
         if (!g_logs && !g_debug)
-            vars.push_back(P + L"LOG=error,larp_gpu::host=info");
+            vars.push_back(P + (CardTimed() ? L"LOG=error,larp_gpu::host=info,larp_gpu::cardzones=info,larp_gpu::framewaits=info" : L"LOG=error,larp_gpu::host=info"));
         // Gimzzy's runner (larp.exe): its package's default switches, as its own play script gives them.
         if (_wcsicmp(runner.filename().c_str(), L"larp.exe") == 0)
             ReadEnvFile(bin / L"extra-env.txt", vars);
@@ -1630,6 +1659,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         if (g_auto)
             AutoVariables(P, vars);
         ReadEnvFile(ConfigFile(L"extra-env.txt"), vars);   // the player's own LARP_* lines, last: they win
+        comparing::Variables(vars);                        // but a comparison test changes one thing, whatever they say
         KeepLastOfEach(vars);
         // Series S has no native size: left there (by hand, or Auto's Series X step) the game crashes at the start.
         if (g_seriesS && SettingsIniValue(SettingsFile(), "upscaler_mode") == "native")
@@ -1657,11 +1687,13 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         // Logs off (Settings > Advanced): the runner's output goes nowhere; its crash reports
         // still go to Content\data\<title>\crashes.log.
         // Whose log it is, for Auto-optimize. Auto off: no name, so it never learns from settings it did not choose.
-        if ((g_logs || g_debug) && g_auto)
+        if ((g_logs || g_debug) && g_auto && !NotForAuto())
             std::wofstream(RunLogRuntimeFile(), std::ios::trunc) << ActiveRuntime();
         else if (g_logs || g_debug)
             fs::remove(RunLogRuntimeFile(), ec);
         BackupSaves();
+        PutConverterTimer();
+        HoldConverterBack(false);   // all of it while the game loads; held back when the cover goes
         HANDLE log = CreateFileW(SessionLogFile().c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         STARTUPINFOW si{ sizeof(si) };
         si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -1683,6 +1715,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         AllowSetForegroundWindow(pi.dwProcessId);
         CloseHandle(pi.hThread);
         g_runner = pi.hProcess;
+        diagrun::Begin(g_runner, runner, vars, cmd);
         return true;
     }
 
@@ -1704,6 +1737,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         double shownProgress = 0.0;    // what the bar shows, easing toward progress
         long long left = -1, most = 0;      // pipelines still to make, from the runner's frame-rate line (-1: it says none)
         int noneLeft = 0;                   // how many of those lines in a row had none
+        long long turning = 0, turningOf = 0;        // shaders still to translate for a GTX 10 (its own job, after the pipelines')
+        std::uint64_t turnedAt = 0, turnLookAt = 0;  // when that last moved; when it was last looked at
+        bool turningNow = false;
         RECT placed{};                      // where the cover is, and when it was last put on top
         std::uint64_t raisedAt = 0, notInFrontAt = 0;
         std::uint64_t autoConfirmAt = 0;   // when the game's profile screen gets its confirm key
@@ -1759,6 +1795,57 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
     }
 
+    // --- The shader converter of a runtime that draws on a GTX 10 (meshemu\tools\meshemu-conv.exe) ---
+    // It turns the game's mesh shaders into ones the card has, beside the pipelines and after them, on most of the
+    // processor's threads. meshemu\convert-progress.txt says what is left ("<left> <of>", or "reading"), and
+    // meshemu\convert-jobs.txt how many threads it may use: all while the cover is up, two once the game is played.
+    // third_party/meshemu-conv (ours) reads and writes them; another one leaves no progress file and is not waited for.
+    fs::path ConverterDir()
+    {
+        const std::wstring rt = ActiveRuntime();
+        return IsMeshEmulatingRuntime(rt) ? g_content / L"runtimes" / rt / L"meshemu" : fs::path();
+    }
+    void HoldConverterBack(bool hold)
+    {
+        const fs::path dir = ConverterDir();
+        if (dir.empty())
+            return;
+        std::error_code ec;
+        if (hold)
+            std::ofstream(dir / L"convert-jobs.txt", std::ios::binary | std::ios::trunc) << "2";
+        else
+        {
+            fs::remove(dir / L"convert-jobs.txt", ec);
+            fs::remove(dir / L"convert-progress.txt", ec);   // the last session's
+        }
+    }
+    // Looked at twice a second while the cover is up.
+    void ReadConverter(std::uint64_t now)
+    {
+        if (now - g_splash.turnLookAt < 500)
+            return;
+        g_splash.turnLookAt = now;
+        const fs::path dir = ConverterDir();
+        std::ifstream in;
+        if (!dir.empty())
+            in.open(dir / L"convert-progress.txt", std::ios::binary);
+        std::string text;
+        if (!in.is_open() || !std::getline(in, text))
+            return;   // none, or being replaced this moment
+        const autoopt::ConverterProgress p = autoopt::ReadConverterProgress(text);
+        if (p.busy != g_splash.turningNow || p.left != g_splash.turning)
+            g_splash.turnedAt = now;
+        g_splash.turningNow = p.busy;
+        g_splash.turning = p.left;
+        g_splash.turningOf = p.of;
+    }
+    // Done when it has had nothing to do for 3 s (it is started again for what came meanwhile). One that has not
+    // moved for 2 minutes is stuck or gone: the game goes on without it.
+    bool ConverterDone(std::uint64_t now)
+    {
+        return now - g_splash.turnedAt > (g_splash.turningNow ? 120000u : 3000u);
+    }
+
     void PaintSplash(HWND hwnd)
     {
         PAINTSTRUCT ps;
@@ -1796,12 +1883,21 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             SelectObject(mem, oldPen);
             DeleteObject(pen);
             SelectObject(mem, g_font.normal);
-            ShadowText(mem, T(L"Compiling shaders, please wait. This may take a while.", L"Compilation des shaders, veuillez patienter. Cela peut prendre un moment."),
+            // Two jobs, each with its own count: the pipelines, then what is still to translate for the card.
+            const bool pipelinesDone = g_splash.cacheDone || g_splash.noneLeft >= 2;
+            const bool turning = pipelinesDone && g_splash.turningNow && g_splash.turning > 0;
+            std::wstring message = T(L"Compiling shaders, please wait. This may take a while.", L"Compilation des shaders, veuillez patienter. Cela peut prendre un moment.");
+            if (turning)
+                message = std::wstring(T(L"Translating shaders for your graphics card. Left:", L"Conversion des shaders pour votre carte graphique. Restants :")) + L" " + std::to_wstring(g_splash.turning);
+            else if (g_splash.left > 20)
+                message += L" (" + std::to_wstring(g_splash.left) + L")";
+            ShadowText(mem, message,
                        RECT{ cx + rad + 14, cy - 15, c.right - 460, cy + 15 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             // Bottom right: the real share of pipelines made and its percentage.
             if (g_splash.progress >= 0.0)
             {
-                const double p = std::clamp(g_splash.cacheDone ? 1.0 : g_splash.shownProgress, 0.0, 1.0);
+                const double p = turning ? std::clamp(1.0 - static_cast<double>(g_splash.turning) / static_cast<double>(std::max(1LL, g_splash.turningOf)), 0.0, 1.0)
+                                         : std::clamp(g_splash.cacheDone ? 1.0 : g_splash.shownProgress, 0.0, 1.0);
                 const RECT bar{ c.right - 70 - 360, cy - 4, c.right - 70, cy + 4 };
                 const int w = static_cast<int>((bar.right - bar.left) * p);
                 FillBox(mem, bar, 4, kRaised, 255);
@@ -1899,7 +1995,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             const std::uint64_t since = GetTickCount64() - (g_splash.lastCompileLine ? g_splash.lastCompileLine : g_splash.start);
             // A runner that counts them: until none is left (two lines in a row; the first may come before the
             // game has asked for any). The game takes no key before that either.
-            const bool done = g_splash.cacheDone || g_splash.noneLeft >= 2 || (g_splash.left < 0 && !g_splash.cacheStarted && since > 8000);
+            ReadConverter(GetTickCount64());
+            const bool done = (g_splash.cacheDone || g_splash.noneLeft >= 2 || (g_splash.left < 0 && !g_splash.cacheStarted && since > 8000)) &&
+                              ConverterDone(GetTickCount64());
             if (g_splash.progress >= 0.0)
                 g_splash.shownProgress += (g_splash.progress - g_splash.shownProgress) * 0.25;   // smooth, never back
             const std::uint64_t now = GetTickCount64();
@@ -2067,6 +2165,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         {
             debugview::KeysLeft();
             KillTimer(hwnd, kSplashTimer);
+            if (!g_splash.preview)
+                HoldConverterBack(true);   // the game is played from here on
             mciSendStringW(L"close hlebmusic", nullptr, 0, nullptr);
             std::error_code ec;
             fs::remove(MusicFile(), ec);
@@ -2249,7 +2349,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
     }
 
     // --- Settings list ---------------------------------------------------
-    enum class RowKind { Header, Auto, Runtime, SaveSlot, Mode, Rate, Controls, Display, Lang, Option, Fps, Logs, Music, Debug, GameFolder, GameSearch, SavesFolder, RuntimesFolder, EmuUpdate, LogCopy, LogReport, LogSessions, LogsFolder };
+    enum class RowKind { Header, Auto, Runtime, SaveSlot, Mode, Rate, Controls, Display, Lang, Option, Fps, Logs, Music, Debug, GameFolder, GameSearch, SavesFolder, RuntimesFolder, EmuUpdate, LogCopy, LogReport, LogSessions, LogsFolder, Diagnosis, ConvTimer, Compare, ComparePlace };
     struct Row
     {
         RowKind kind;
@@ -2405,6 +2505,14 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         rows.push_back({ RowKind::LogsFolder });
         rows.push_back({ RowKind::Logs });
         rows.push_back({ RowKind::Debug });
+        rows.push_back({ RowKind::Header, 0, L"performance" });
+        rows.push_back({ RowKind::Diagnosis });
+        rows.push_back({ RowKind::ConvTimer });
+        if (g_compare)   // launcher.ini compare=on, for whoever works on Hleb: thirty starts are nothing to ask of a player
+        {
+            rows.push_back({ RowKind::Compare });
+            rows.push_back({ RowKind::ComparePlace });
+        }
         for (const wchar_t* tab : { L"display", L"framegen", L"gameplay", L"graphics", L"advanced" })
         {
             rows.push_back({ RowKind::Header, 0, tab });
@@ -2455,6 +2563,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             return T(L"EMULATOR", L"ÉMULATEUR");
         if (h == L"logs")
             return T(L"LOGS", L"JOURNAUX");
+        if (h == L"performance")
+            return T(L"PERFORMANCE", L"PERFORMANCES");
         if (h == L"saves")
             return T(L"SAVE GAME", L"SAUVEGARDE");
         if (h == L"picture")
@@ -2496,6 +2606,10 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         case RowKind::LogReport: return T(L"Save a report", L"Enregistrer un rapport");
         case RowKind::LogSessions: return T(L"Last sessions", L"Dernières parties");
         case RowKind::LogsFolder: return T(L"Open the logs folder", L"Ouvrir le dossier des journaux");
+        case RowKind::Diagnosis: return T(L"What limits the FPS", L"Ce qui limite les FPS");
+        case RowKind::ConvTimer: return T(L"Detailed timer", L"Chrono détaillé");
+        case RowKind::Compare: return T(L"Comparison test", L"Test comparatif");
+        case RowKind::ComparePlace: return T(L"Test place", L"Lieu du test");
         case RowKind::GameFolder: return T(L"Game folder", L"Dossier du jeu");
         case RowKind::GameSearch: return T(L"Search this PC again", L"Chercher à nouveau sur ce PC");
         case RowKind::SavesFolder: return T(L"Open the saves folder", L"Ouvrir le dossier des sauvegardes");
@@ -2532,6 +2646,14 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         switch (r.kind)
         {
         case RowKind::Runtime: return RuntimesStatus();
+        case RowKind::Diagnosis: return diagrun::About();
+        case RowKind::ConvTimer:
+            return T(L"Graphics card: how many milliseconds of each frame go into trees, shadows, people, buildings and the rest.\n\nConverter: for GTX 10 cards with PascalVODKA, the cost of replacing mesh shaders.\n\nThe game runs slower while either is on: one session, then off again. Auto-optimize does not learn from it. Not used during a comparison test.",
+                     L"Carte graphique : combien de millisecondes de chaque image vont aux arbres, aux ombres, aux gens, aux bâtiments et au reste.\n\nConvertisseur : pour les cartes GTX 10 avec PascalVODKA, le coût du remplacement des mesh shaders.\n\nLe jeu est plus lent avec l'un ou l'autre : une partie, puis désactivez. L'optimisation auto n'en apprend rien. Pas utilisé pendant un test comparatif.");
+        case RowKind::Compare: return comparing::About();
+        case RowKind::ComparePlace:
+            return T(L"Where you stand for the comparison test. Results are kept apart: do it once among many trees and once in the city.",
+                     L"Où vous vous tenez pour le test comparatif. Les résultats sont séparés : une fois parmi les arbres, une fois en ville.");
         case RowKind::SaveSlot:
             return std::wstring(T(L"Your own: your story as you played it.\n\n100% save: a finished game (every mission, all of the map). "
                                   L"Each keeps its own progress; switching never deletes either.\n\n",
@@ -2615,7 +2737,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
     }
 
-    bool RowHasValue(const Row& r) { return r.kind == RowKind::Auto || r.kind == RowKind::Runtime || r.kind == RowKind::SaveSlot || r.kind == RowKind::Mode || r.kind == RowKind::Rate || r.kind == RowKind::Lang || r.kind == RowKind::Controls || r.kind == RowKind::Display || r.kind == RowKind::Fps || r.kind == RowKind::Music || r.kind == RowKind::Logs || r.kind == RowKind::Option || r.kind == RowKind::Debug; }
+    bool RowHasValue(const Row& r) { return r.kind == RowKind::Auto || r.kind == RowKind::Runtime || r.kind == RowKind::SaveSlot || r.kind == RowKind::Mode || r.kind == RowKind::Rate || r.kind == RowKind::Lang || r.kind == RowKind::Controls || r.kind == RowKind::Display || r.kind == RowKind::Fps || r.kind == RowKind::Music || r.kind == RowKind::Logs || r.kind == RowKind::Option || r.kind == RowKind::Debug || r.kind == RowKind::Diagnosis || r.kind == RowKind::ConvTimer || r.kind == RowKind::Compare || r.kind == RowKind::ComparePlace; }
 
     std::wstring RowValue(const Row& r)
     {
@@ -2644,6 +2766,10 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         case RowKind::Music: return g_music == 0 ? T(L"Off", L"Coupée") : std::to_wstring(g_music) + L" %";
         case RowKind::Logs: return g_logs ? T(L"On", L"Activé") : T(L"Off", L"Désactivé");
         case RowKind::Debug: return g_debug ? T(L"On", L"Activé") : T(L"Off", L"Désactivé");
+        case RowKind::Diagnosis: return diagrun::Value();
+        case RowKind::ConvTimer: return g_timer == 1 ? T(L"Graphics card", L"Carte graphique") : g_timer == 2 ? T(L"Converter", L"Convertisseur") : T(L"Off", L"Désactivé");
+        case RowKind::Compare: return comparing::Value();
+        case RowKind::ComparePlace: return g_compareCity ? T(L"City, few trees", L"Ville, peu d'arbres") : T(L"Many trees", L"Beaucoup d'arbres");
         case RowKind::Option:
             if (const std::wstring* a = AutoValue(g_options[r.option].key))
                 return ShowValue(*a) + L" (Auto)";
@@ -2723,6 +2849,21 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             break;
         case RowKind::Debug:
             g_debug = !g_debug;
+            WritePrefs();
+            break;
+        case RowKind::ConvTimer:
+            // The converter's only where there is one (PascalVODKA).
+            do
+                g_timer = (g_timer + dir + 3) % 3;
+            while (g_timer == 2 && !IsMeshEmulatingRuntime(ActiveRuntime()));
+            WritePrefs();
+            break;
+        case RowKind::Compare:
+            g_compare = !g_compare && g_auto;
+            WritePrefs();
+            break;
+        case RowKind::ComparePlace:
+            g_compareCity = !g_compareCity;
             WritePrefs();
             break;
         case RowKind::Controls:
@@ -2845,7 +2986,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
     // The value of an on / off row: a pill, pink with the knob on the right when on.
     bool IsToggle(const Row& r)
     {
-        if (!RowHasValue(r))
+        if (!RowHasValue(r) || r.kind == RowKind::ConvTimer || r.kind == RowKind::Compare)
             return false;
         const std::wstring v = RowValue(r);
         if (v != T(L"On", L"Activé") && v != T(L"Off", L"Désactivé"))
@@ -2872,11 +3013,12 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         // Every section in a column, the launcher's own above, the picture's under a gap;
         // LB and RB at the foot of it, always at the same place.
         int y = g_settingsTabs.top;
+        const int tabH = std::min(40, static_cast<int>(g_settingsTabs.bottom - g_settingsTabs.top - 36 - 16) / std::max(1, TabCount()));
         for (int t = 0; t < TabCount(); ++t)
         {
             if (TabName(t) == L"display")
                 y += 16;
-            const RECT r{ g_settingsTabs.left, y, g_settingsTabs.right, y + 40 };
+            const RECT r{ g_settingsTabs.left, y, g_settingsTabs.right, y + tabH };
             const bool on = t == g_tab, hot = PtInRect(&r, g_mouse) != 0;
             if (on || hot)
                 FillBox(dc, r, 12, on ? kRaised : kSurface, 255);
@@ -2884,7 +3026,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             PlainText(dc, HeaderText(TabName(t)), RECT{ r.left + 16, r.top, r.right - 8, r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                       on ? kCream : hot ? kCream : kSoft);
             g_tabRects.push_back({ t, r });
-            y += 40;
+            y += tabH;
         }
         const int half = (g_settingsTabs.right - g_settingsTabs.left - 8) / 2;
         for (const bool after : { false, true })
@@ -2958,10 +3100,10 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 SelectObject(dc, g_font.row);
                 DrawToggle(dc, v.right, cy, on, sel);
             }
-            else if (row.kind == RowKind::EmuUpdate)
+            else if (row.kind == RowKind::EmuUpdate || row.kind == RowKind::Diagnosis)
             {
                 SelectObject(dc, g_font.row);
-                PlainText(dc, EmuValue(row.option), RECT{ valueLeft, r.top, v.right - 24, r.bottom },
+                PlainText(dc, row.kind == RowKind::Diagnosis ? diagrun::Value() : EmuValue(row.option), RECT{ valueLeft, r.top, v.right - 24, r.bottom },
                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, sel ? text : kSoft);
                 Chevron(v, true, faint);
             }
@@ -3274,7 +3416,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
     // --- Actions ---------------------------------------------------------------------------
     // Settings > Advanced: Content\mods in the Explorer (made when missing).
     // Settings > Game and Save game: the rows that do something when chosen.
-    bool IsGameRow(RowKind k) { return k == RowKind::GameFolder || k == RowKind::GameSearch || k == RowKind::SavesFolder || k == RowKind::RuntimesFolder || k == RowKind::LogCopy || k == RowKind::LogReport || k == RowKind::LogSessions || k == RowKind::LogsFolder; }
+    bool IsGameRow(RowKind k) { return k == RowKind::GameFolder || k == RowKind::GameSearch || k == RowKind::SavesFolder || k == RowKind::RuntimesFolder || k == RowKind::LogCopy || k == RowKind::LogReport || k == RowKind::LogSessions || k == RowKind::LogsFolder || k == RowKind::Diagnosis; }
     void GameRowAction(HWND hwnd, RowKind k)
     {
         if (k == RowKind::GameFolder)
@@ -3303,9 +3445,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
         else if (k == RowKind::LogSessions)
             ShellExecuteW(hwnd, L"open", SessionsFile().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        else if (k == RowKind::SavesFolder || k == RowKind::RuntimesFolder || k == RowKind::LogsFolder)
+        else if (k == RowKind::SavesFolder || k == RowKind::RuntimesFolder || k == RowKind::LogsFolder || k == RowKind::Diagnosis)
         {
-            const fs::path dir = k == RowKind::SavesFolder ? SavesDir() : k == RowKind::LogsFolder ? LogsDir() : g_content / L"runtimes";
+            const fs::path dir = k == RowKind::SavesFolder ? SavesDir() : k == RowKind::LogsFolder ? LogsDir() : k == RowKind::Diagnosis ? diagrun::Dir() : g_content / L"runtimes";
             std::error_code ec;
             fs::create_directories(dir, ec);
             ShellExecuteW(hwnd, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);

@@ -24,7 +24,7 @@ jobs:
 
       - name: Optimizer tests
         shell: bash
-        run: g++ -std=c++20 -I src/launcher tests/optimizer_test.cpp -o optimizer_test && ./optimizer_test
+        run: g++ -std=c++20 -I src/launcher tests/optimizer_test.cpp -o optimizer_test && ./optimizer_test && g++ -std=c++20 -I src/launcher tests/diagnose_test.cpp -o diagnose_test && ./diagnose_test && g++ -std=c++20 -I src/launcher tests/compare_test.cpp -o compare_test && ./compare_test
 
       - name: Package
         shell: pwsh

@@ -318,7 +318,9 @@
         const std::string have = Sha256Hex(exe);
         // Hleb's own one before 1.3.3: it looked at every old conversion again for each few new ones, seconds of
         // many threads while the game was played.
-        const bool ownOld = have == "f7b51ed316ba2e118ed65182b12975ef22d4c2c7a362c31cfeea5a8bce84ea27";
+        // The one of 1.3.3: it took three quarters of the processor while the game was played, and told nobody.
+        const bool ownOld = have == "f7b51ed316ba2e118ed65182b12975ef22d4c2c7a362c31cfeea5a8bce84ea27" ||
+                            have == "cf91fb85c3753a156fbe0f1c9a49d55e4758a0177f6e3653f88565a6f45bd91e";
         if (!ownOld && have != "fefb2dc4926b7420054deb0ce0ff181de7000d760dacb6026bc2a6273a3aab8d")
             return;
         HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(36), RT_RCDATA);
