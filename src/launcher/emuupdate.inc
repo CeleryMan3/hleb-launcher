@@ -315,7 +315,11 @@
     void QuickenConverter(const fs::path& bin)
     {
         const fs::path exe = bin / L"meshemu" / L"tools" / L"meshemu-conv.exe";
-        if (Sha256Hex(exe) != "fefb2dc4926b7420054deb0ce0ff181de7000d760dacb6026bc2a6273a3aab8d")
+        const std::string have = Sha256Hex(exe);
+        // Hleb's own one before 1.3.3: it looked at every old conversion again for each few new ones, seconds of
+        // many threads while the game was played.
+        const bool ownOld = have == "f7b51ed316ba2e118ed65182b12975ef22d4c2c7a362c31cfeea5a8bce84ea27";
+        if (!ownOld && have != "fefb2dc4926b7420054deb0ce0ff181de7000d760dacb6026bc2a6273a3aab8d")
             return;
         HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(36), RT_RCDATA);
         HGLOBAL data = res ? LoadResource(nullptr, res) : nullptr;
@@ -323,7 +327,7 @@
             return;
         fs::path fresh = exe, original = exe;
         fresh.replace_filename(L"meshemu-conv.new.exe");
-        original.replace_filename(L"meshemu-conv.original.exe");
+        original.replace_filename(ownOld ? L"meshemu-conv.old.exe" : L"meshemu-conv.original.exe");
         const std::streamsize size = static_cast<std::streamsize>(SizeofResource(nullptr, res));
         std::ofstream out(fresh, std::ios::binary | std::ios::trunc);
         out.write(static_cast<const char*>(LockResource(data)), size);

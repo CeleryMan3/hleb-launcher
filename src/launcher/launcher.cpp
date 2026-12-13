@@ -2027,6 +2027,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         return out ? music : fs::path();
     }
 
+    // debug_overlay.inc: its log window's F9 (the cover may have the keyboard's raw input).
+    namespace debugview { void Key(const RAWKEYBOARD& k); void KeysLeft(); }
+
     LRESULT CALLBACK SplashProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         switch (msg)
@@ -2048,6 +2051,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             if (size && GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buffer.data(), &size, sizeof(RAWINPUTHEADER)) == size)
             {
                 const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer.data());
+                if (raw->header.dwType == RIM_TYPEKEYBOARD)
+                    debugview::Key(raw->data.keyboard);
                 if (raw->header.dwType == RIM_TYPEKEYBOARD && !(raw->data.keyboard.Flags & RI_KEY_BREAK))
                     g_inputPressed = g_splash.ready;   // a key went down (which one is not kept)
                 else if (raw->header.dwType == RIM_TYPEMOUSE &&
@@ -2060,6 +2065,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         }
         case WM_DESTROY:
         {
+            debugview::KeysLeft();
             KillTimer(hwnd, kSplashTimer);
             mciSendStringW(L"close hlebmusic", nullptr, 0, nullptr);
             std::error_code ec;

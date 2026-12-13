@@ -2,7 +2,7 @@
 // runs and is in front. It follows Content\logs\game.log, the emulator's own output, as it is written.
 // Each line gets the time it was read and a level (ERROR, WARN, INFO, DEBUG), in its colour; the
 // newest lines at the bottom (it scrolls by itself). The window is see-through, never takes the
-// mouse or the keyboard, and is painted 4 times a second at most (GDI, a few lines): no cost to
+// mouse or the keyboard (F9, seen through raw input, hides and shows it), and is painted 4 times a second at most (GDI, a few lines): no cost to
 // the game worth naming. Included by launcher.cpp (inside its namespace).
 
 namespace debugview
@@ -28,6 +28,9 @@ namespace debugview
     std::deque<Line> g_lines;
     std::vector<Followed> g_files;
     bool g_dirty = false;
+    bool g_hidden = false;     // F9
+    bool g_f9Down = false;
+    bool g_keysHere = false;   // the keyboard's raw input comes to this window, not to the loading cover
     HFONT g_mono = nullptr, g_head = nullptr;
 
     Level LevelOf(const std::string& s)
@@ -188,7 +191,7 @@ namespace debugview
         int counts[4] = {};
         for (const Line& l : g_lines)
             ++counts[static_cast<int>(l.level)];
-        const std::wstring title = L"HLEB DEBUG  \x2022  " + std::to_wstring(counts[3]) + L" errors, " + std::to_wstring(counts[2]) + L" warnings  \x2022  F9: performance panel";
+        const std::wstring title = L"HLEB DEBUG  \x2022  " + std::to_wstring(counts[3]) + L" errors, " + std::to_wstring(counts[2]) + L" warnings  \x2022  F9: hide";
         DrawTextW(dc, title.c_str(), -1, &head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(dc, g_mono);
         const int lineH = 16, top = 30, rows = (kHeight - top - 4) / lineH;
@@ -237,6 +240,41 @@ namespace debugview
             ShowWindow(g_window, SW_HIDE);
     }
 
+    void KeysLeft() { g_keysHere = false; }
+
+    // F9 with the game in front: the window goes, or comes back. The game gets the key too (the emulator's own
+    // panel). Called with each key of raw input, whichever window of Hleb has it.
+    void Key(const RAWKEYBOARD& k)
+    {
+        if (k.VKey != VK_F9)
+            return;
+        const bool down = !(k.Flags & RI_KEY_BREAK), first = down && !g_f9Down;   // held: one press
+        g_f9Down = down;
+        if (!first || !g_debug)
+            return;
+        DWORD front = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &front);
+        if (front != GetCurrentProcessId() && front != FindGamePid())
+            return;
+        g_hidden = !g_hidden;
+        if (g_hidden)
+            Hide();
+        else
+            g_dirty = true;   // the next Tick shows it
+    }
+
+    LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        if (msg == WM_INPUT)
+        {
+            RAWINPUT raw{};
+            UINT size = sizeof(raw);
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1) && raw.header.dwType == RIM_TYPEKEYBOARD)
+                Key(raw.data.keyboard);
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
     // Every 250 ms (kTimer): the game running, debug mode on, and the game in front: shown at its top left.
     void Tick()
     {
@@ -245,6 +283,7 @@ namespace debugview
         {
             Hide();
             g_files.clear();
+            g_hidden = false;   // the next game starts with it
             return;
         }
         if (g_files.empty())
@@ -268,7 +307,7 @@ namespace debugview
         if (!g_window)
         {
             WNDCLASSW wc{};
-            wc.lpfnWndProc = DefWindowProcW;
+            wc.lpfnWndProc = Proc;
             wc.hInstance = GetModuleHandleW(nullptr);
             wc.lpszClassName = L"HlebDebugView";
             RegisterClassW(&wc);
@@ -279,6 +318,15 @@ namespace debugview
             g_dirty = true;
         }
         if (!g_window)
+            return;
+        // One window of a program gets the keyboard's raw input: the loading cover takes it while it says "Play"
+        // (and passes the key on); once the cover is gone, it is taken back.
+        if (!g_keysHere)
+        {
+            const RAWINPUTDEVICE rid{ 0x01, 0x06, RIDEV_INPUTSINK, g_window };
+            g_keysHere = RegisterRawInputDevices(&rid, 1, sizeof(rid)) != 0;
+        }
+        if (g_hidden)
             return;
         // Bottom left of the game's picture (the game's own panels use the top).
         RECT client{};

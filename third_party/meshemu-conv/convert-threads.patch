@@ -1,8 +1,8 @@
 diff --git a/meshemu/conv/src/main.rs b/meshemu/conv/src/main.rs
-index cc59bc2..9ccd3b7 100644
+index cc59bc2..6acc3eb 100644
 --- a/meshemu/conv/src/main.rs
 +++ b/meshemu/conv/src/main.rs
-@@ -153,43 +153,87 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
+@@ -153,43 +153,105 @@ fn convert_pair(dxc: &Dxc, dump: &Path, cache: &Path, ms: &str, ps: &str) -> ir:
      })
  }
  
@@ -55,6 +55,20 @@ index cc59bc2..9ccd3b7 100644
 -                        Ok(line) if line.is_empty() => {}
 -                        Ok(line) => println!("{line}"),
 -                        Err(e) => println!("FAIL corner {pair}: {e}"),
++    // What is already made is told from one listing of the cache. Asked file by file, each start of the converter
++    // (one for every few new pairs, while the game is played) spent seconds of many threads on thousands of old
++    // pairs. cv11.rev: the revision the corner outputs in the cache were all checked against.
++    let have: std::collections::HashSet<String> = fs::read_dir(cache).map_err(|e| format!("{}: {e}", cache.display()))?
++        .filter_map(|e| e.ok()?.file_name().into_string().ok())
++        .collect();
++    let rev_file = cache.join("cv11.rev");
++    let checked = fs::read_to_string(&rev_file).is_ok_and(|t| t.trim() == CORNER_REV.to_string());
++    let all = pairs.len();
++    pairs.retain(|p| {
++        let corner_made = || have.contains(&format!("{p}.cv11.no")) || (have.contains(&format!("{p}.cv11.dxil")) && have.contains(&format!("{p}.meta11")));
++        !(have.contains(&format!("{p}.vs10.dxil")) && (!corner || (checked && corner_made())))
++    });
++    let made_before = all - pairs.len();
 +    // A title that makes thousands of mesh pipelines at once (one thread took over 40 minutes for 7,000 pairs, and
 +    // what is not converted is not drawn): three quarters of the threads, or MESHEMU_JOBS.
 +    let jobs = std::env::var("MESHEMU_JOBS").ok().and_then(|n| n.parse().ok())
@@ -110,8 +124,12 @@ index cc59bc2..9ccd3b7 100644
 +    });
 +    if let Some(e) = load_err.lock().unwrap().take() {
 +        return Err(e);
-     }
++    }
 +    let (ok, fail) = (ok.into_inner(), fail.into_inner());
++    if corner && !checked {
++        let _ = fs::write(&rev_file, CORNER_REV.to_string());
+     }
++    let ok = ok + made_before;
      println!("{ok} converted, {fail} failed");
      Ok(())
  }

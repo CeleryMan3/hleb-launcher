@@ -30,6 +30,8 @@ if(EXISTS ${SPLASH_MUSIC})
 endif()
 set(HLEB_GENERATED ${CMAKE_CURRENT_BINARY_DIR}/generated)
 file(CONFIGURE OUTPUT ${HLEB_GENERATED}/hleb.rc CONTENT "${HLEB_RC}")
+# Packed into the launcher again when it changes (the .rc itself stays the same).
+set_source_files_properties(${HLEB_GENERATED}/hleb.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/meshemu-conv/meshemu-conv.exe")
 
 # miniz (MIT, third_party/miniz): unpacks the emulators' release zips, writes the report zip.
 add_library(hleb_miniz STATIC third_party/miniz/miniz.c)
