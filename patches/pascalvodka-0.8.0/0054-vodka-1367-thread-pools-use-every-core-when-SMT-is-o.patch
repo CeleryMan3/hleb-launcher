@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:03:04 +0200
+Subject: [PATCH 54/63] vodka #1367: thread pools use every core when SMT is
+ off
+
+---
+ crates/larp-gpu/src/cpucores.rs      | 91 ++++++++++++++++++++++++++++
+ crates/larp-gpu/src/lib.rs           |  1 +
+ crates/larp-gpu/src/list/thin.rs     |  5 ++
+ crates/larp-gpu/src/pipeline/make.rs |  3 +-
+ 4 files changed, 99 insertions(+), 1 deletion(-)
+ create mode 100644 crates/larp-gpu/src/cpucores.rs
+
+diff --git a/crates/larp-gpu/src/cpucores.rs b/crates/larp-gpu/src/cpucores.rs
+new file mode 100644
+index 00000000..ac9ba9f4
+--- /dev/null
++++ b/crates/larp-gpu/src/cpucores.rs
+@@ -0,0 +1,91 @@
++//! Physical-core detection, so thread pools sized from the logical
++//! processor count do not treat an SMT-off (8 cores / 8 threads) CPU like a
++//! 4-core SMT chip. `LARP_SMT_OFF_TUNING=0` keeps VODKA's sizes.
++
++use std::sync::OnceLock;
++
++/// `(physical cores, logical processors)` of the host.
++pub fn cores() -> (usize, usize) {
++    static CORES: OnceLock<(usize, usize)> = OnceLock::new();
++    *CORES.get_or_init(|| {
++        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
++        let physical = physical_cores().filter(|&p| p >= 1 && p <= logical).unwrap_or(logical);
++        (physical, logical)
++    })
++}
++
++/// Physical cores when SMT / Hyper-Threading is off on a CPU with at least
++/// six cores (every core runs one logical processor); `None` otherwise.
++pub fn smt_off_cores() -> Option<usize> {
++    static OFF: OnceLock<Option<usize>> = OnceLock::new();
++    *OFF.get_or_init(|| {
++        let off = std::env::var("LARP_SMT_OFF_TUNING")
++            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "OFF"));
++        let (physical, logical) = cores();
++        let result = (!off && physical == logical && physical >= 6).then_some(physical);
++        tracing::info!(physical, logical, smt_off_tuning = result.is_some(), "cpu cores");
++        result
++    })
++}
++
++fn physical_cores() -> Option<usize> {
++    use windows_sys::Win32::System::SystemInformation::{
++        GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
++    };
++    let mut len = 0u32;
++    // SAFETY: size query with a null buffer.
++    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len) };
++    if len == 0 {
++        return None;
++    }
++    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
++    // SAFETY: `buf` holds at least `len` bytes, 8-byte aligned.
++    let ok = unsafe {
++        GetLogicalProcessorInformationEx(
++            RelationProcessorCore,
++            buf.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
++            &mut len,
++        )
++    };
++    if ok == 0 {
++        return None;
++    }
++    // SAFETY: the call filled `len` bytes of `buf`, which outlives `bytes`.
++    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len as usize) };
++    let (mut at, mut count) = (0usize, 0usize);
++    while at + 8 <= bytes.len() {
++        let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?) as usize;
++        if size < 8 {
++            return None;
++        }
++        count += 1;
++        at += size;
++    }
++    (count > 0).then_some(count)
++}
++
++/// Translator threads for `logical` processors with SMT off on `physical`
++/// cores: all but two cores, which stay free for the title's own threads.
++pub fn smt_off_translators(physical: usize) -> usize {
++    physical.saturating_sub(2).clamp(2, 8)
++}
++
++/// In-world shader worker cap with SMT off: sized as VODKA would size it for
++/// the same core count with SMT on.
++pub fn smt_off_in_world_cap(physical: usize) -> usize {
++    (physical * 2 / 6).clamp(1, 3)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn eight_core_smt_off_sizes() {
++        assert_eq!(smt_off_translators(8), 6);
++        assert_eq!(smt_off_in_world_cap(8), 2);
++        assert_eq!(smt_off_translators(6), 4);
++        assert_eq!(smt_off_in_world_cap(6), 2);
++        assert_eq!(smt_off_translators(16), 8);
++    }
++}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index cdfd837c..ed87c0e1 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -20,6 +20,7 @@ mod submitahead;
+ pub mod framewaits;
+ #[cfg(feature = "aftermath")]
+ mod aftermath;
++pub mod cpucores;
+ mod allocators;
+ mod ambient;
+ mod askwhy;
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index 13de85a8..35458fd2 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -919,6 +919,11 @@ fn threads() -> usize {
+     {
+         return n.min(MOST_THREADS);
+     }
++    // With SMT off, half the logical processors is half the cores, not
++    // the core count the 6C/12T benchmark below was tuned for.
++    if let Some(physical) = crate::cpucores::smt_off_cores() {
++        return crate::cpucores::smt_off_translators(physical);
++    }
+     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+     // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
+     // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 0e315244..f62b2fcb 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -2025,7 +2025,8 @@ fn in_world_worker_cap() -> usize {
+     static CAP: OnceLock<usize> = OnceLock::new();
+     *CAP.get_or_init(|| {
+         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+-        let default = (logical / 6).clamp(1, 3);
++        let default = crate::cpucores::smt_off_cores()
++            .map_or((logical / 6).clamp(1, 3), crate::cpucores::smt_off_in_world_cap);
+         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
+             .ok()
+             .and_then(|s| s.trim().parse::<usize>().ok())

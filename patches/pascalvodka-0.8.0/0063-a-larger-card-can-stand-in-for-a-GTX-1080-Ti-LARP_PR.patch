@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:25:00 +0200
+Subject: [PATCH 63/63] a larger card can stand in for a GTX 1080 Ti:
+ LARP_PRETEND_GPU=pascal
+
+---
+ crates/larp-gpu/src/host.rs | 24 +++++++++++++++++++++++-
+ crates/larp-gpu/src/rt.rs   |  2 +-
+ 2 files changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 45403709..22b9252d 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2302,7 +2302,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
+                 size_of_val(&options) as u32,
+             )
+         };
+-        let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
++        let tier = if asked.is_ok() { as_pretended(options.RaytracingTier.0) } else { 0 };
+         larp_shader::emit::sites::set_host_no_rt(tier < D3D12_RAYTRACING_TIER_1_1.0);
+         tracing::info!(
+             tier = format_args!("{}.{}", tier / 10, tier % 10),
+@@ -16429,6 +16429,21 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
+         .fold(state, |s, &(_, _, bits)| s & !bits)
+ }
+ 
++/// What the system gives a program on a GTX 1080 Ti (11 GB).
++const PASCAL_BUDGET: u64 = 10240 << 20;
++
++/// `LARP_PRETEND_GPU=pascal`: a larger card taken for a GTX 1080 Ti, to try that card's
++/// paths: no inline ray queries (tier 1.0) and 11 GB. Not its speed.
++pub(crate) fn pretends_pascal() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_PRETEND_GPU").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pascal")))
++}
++
++/// The ray-tracing tier (`D3D12_RAYTRACING_TIER`) as [`pretends_pascal`] has it.
++pub(crate) fn as_pretended(tier: i32) -> i32 {
++    if pretends_pascal() { tier.min(10) } else { tier }
++}
++
+ impl Host {
+     /// The card's memory as the system accounts it to this process, in
+     /// bytes: the budget and the use of the card's own memory, then of the
+@@ -16447,6 +16462,9 @@ impl Host {
+                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
+                 .ok()?;
+         }
++        if pretends_pascal() {
++            own.Budget = own.Budget.min(PASCAL_BUDGET);
++        }
+         // The card's budget moved by 256 MB or more since the last look:
+         // said at once, with what was in use at the last look, so the log
+         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
+@@ -16486,6 +16504,7 @@ impl Host {
+             .as_ref()
+             .and_then(|a| unsafe { a.GetDesc1() }.ok())
+             .map_or(0, |d| d.DedicatedVideoMemory as u64)
++            .min(if pretends_pascal() { 11 << 30 } else { u64::MAX })
+     }
+ 
+     /// Whether the host's card is a discrete NVIDIA one.
+@@ -16514,6 +16533,9 @@ impl Host {
+                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
+                 .ok()?;
+         }
++        if pretends_pascal() {
++            own.Budget = own.Budget.min(PASCAL_BUDGET);
++        }
+         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
+             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
+         };
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 0626c05d..b4763feb 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -265,7 +265,7 @@ fn make_ready() -> Option<Ready> {
+             size_of_val(&options) as u32,
+         )
+     };
+-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
++    let tier = if asked.is_ok() { crate::host::as_pretended(options.RaytracingTier.0) } else { 0 };
+     TIER.store(tier as u64, Ordering::Relaxed);
+     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
+     if tier < D3D12_RAYTRACING_TIER_1_1.0 {

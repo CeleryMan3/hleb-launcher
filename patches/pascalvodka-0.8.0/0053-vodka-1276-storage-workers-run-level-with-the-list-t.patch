@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:03:04 +0200
+Subject: [PATCH 53/63] vodka #1276: storage workers run level with the list
+ translators
+
+---
+ README.md                               |  1 +
+ crates/larp-gpu/src/list.rs             |  6 ++
+ crates/larp-gpu/src/list/thin.rs        | 27 +++++++--
+ crates/larp-hle/src/modules/dstorage.rs | 81 ++++++++++++++++++++++---
+ 4 files changed, 103 insertions(+), 12 deletions(-)
+
+diff --git a/README.md b/README.md
+index 98d96f74..bb06e6f3 100644
+--- a/README.md
++++ b/README.md
+@@ -240,6 +240,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
+ | --- | --- |
+ | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
+ | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
++| `LARP_DSTORAGE_PRIORITY=normal` | Run the storage workers at normal priority instead of the translator threads' priority. |
+ | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
+ | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
+ | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index cd991e35..f5ee7845 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -2974,6 +2974,12 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+ 
+ mod thin;
+ 
++/// The thread priority of the threads that translate deferred lists, as
++/// Windows numbers it (`LARP_THIN_PRIORITY`).
++pub fn translator_priority() -> i32 {
++    thin::priority()
++}
++
+ /// Whether list calls are written down and translated by threads of ours
+ /// (`LARP_DEFER_LISTS=1`/`auto`).
+ pub(crate) fn thin_on() -> bool {
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index 39a2f399..13de85a8 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -928,12 +928,22 @@ fn threads() -> usize {
+     (cpus / 2).clamp(2, 8)
+ }
+ 
++/// The translators' thread priority, as Windows numbers it: above normal
++/// (1), or normal (0) with `LARP_THIN_PRIORITY=normal`. The storage
++/// workers run level with it (`larp_hle` dstorage `worker_priority`).
++pub(super) fn priority() -> i32 {
++    static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
++    *PRIORITY.get_or_init(|| priority_for(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
++}
++
++/// [`priority`] for what `LARP_THIN_PRIORITY` holds.
++fn priority_for(asked: Option<&str>) -> i32 {
++    i32::from(!matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")))
++}
++
+ fn start() {
+     let n = threads();
+-    let boost_prio = !matches!(
+-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
+-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
+-    );
++    let boost_prio = priority() > 0;
+     let fast_cores = matches!(
+         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+@@ -2042,6 +2052,15 @@ mod scheduler_tests {
+         r
+     }
+ 
++    #[test]
++    fn the_translators_run_above_normal_unless_asked_for_normal() {
++        assert_eq!(priority_for(None), 1);
++        assert_eq!(priority_for(Some("fast")), 1);
++        for normal in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
++            assert_eq!(priority_for(Some(normal)), 0);
++        }
++    }
++
+     #[test]
+     fn promotion_orders_only_pending_work_and_claims_each_recording_once() {
+         let [small, big, tie, running, other] = std::array::from_fn(|_| job(false));
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 7cf0f1c1..07dfe52b 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -492,7 +492,8 @@ fn total_ram_gib() -> Option<u64> {
+ ///
+ /// RAM shared with pipeline compilation, staging and per-worker decode
+ /// buffers limits the default worker pool. Explicit worker overrides
+-/// still take precedence. Workers run at normal priority for streaming.
++/// still take precedence. Workers run level with the list translators
++/// ([`worker_priority`]).
+ fn memory_cap(ram_gib: Option<u64>) -> usize {
+     match ram_gib {
+         Some(gb) if gb <= 16 => 4,
+@@ -509,8 +510,9 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+ }
+ 
+ // On smaller CPUs a burst of ordinary reads can occupy every logical
+-// processor alongside title recording and list translation. Keep normal
+-// priority for audio and streaming progress, and leave dedicated E-core
++// processor alongside title recording and list translation. Keep the few
++// workers level with the translators for streaming progress
++// ([`worker_priority`]), under the audio's, and leave dedicated E-core
+ // placement and explicit worker overrides alone. Two workers on a 6C/12T
+ // host kept the camera transition smooth even on the initial cache miss.
+ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
+@@ -523,6 +525,35 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
+     }
+ }
+ 
++/// A worker's thread priority, as Windows numbers it: the list
++/// translators' (`translators`, `larp_gpu::list::translator_priority`),
++/// never under normal; normal with `LARP_DSTORAGE_PRIORITY=normal`
++/// (`asked`).
++///
++/// The title stands where it submitted until its batch's status entry is
++/// written (it polls the entry and does nothing else), and a batch is up
++/// to thousands of requests. The console's hardware takes none of the
++/// title's processors for them. Here a worker under the translators and
++/// the title's own workers, which are capped to the translators' priority
++/// on these hosts (`placement` `title_priority_max`), is taken off its
++/// processor in the middle of a request whenever a frame's work is ready,
++/// and on a host with no idle processor one always is: the workers were
++/// raised to normal for that (#185), and the translators have gone above
++/// normal since. Measured on a 6C/12T host driving through the city, the
++/// same two workers, their priority changed every 20 s of one drive: from
++/// the title's Submit to the status entry 77 ms at the median, 990 ms at
++/// the 90th percentile and 1.7 s at the 99th at normal; 37 ms, 440 ms and
++/// 630 ms level with the translators, a request's time in a worker 0.67 ms
++/// against 0.31 ms, 2150 requests served a second against 3000, for the
++/// same processor time in the workers.
++fn worker_priority(translators: i32, asked: Option<&str>) -> i32 {
++    const NORMAL: i32 = 0;
++    if matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")) {
++        return NORMAL;
++    }
++    translators.max(NORMAL)
++}
++
+ /// The scheduler, with its workers started on first use; `None` if not
+ /// even one worker could start.
+ fn scheduler() -> Option<&'static Scheduler> {
+@@ -570,7 +601,14 @@ fn scheduler() -> Option<&'static Scheduler> {
+                     .is_ok()
+             })
+             .count();
+-        tracing::debug!(workers = started, "dstorage: workers");
++        tracing::info!(
++            workers = started,
++            priority = worker_priority(
++                larp_gpu::list::translator_priority(),
++                std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref()
++            ),
++            "dstorage: workers, level with the list translators (LARP_DSTORAGE_PRIORITY=normal keeps them at normal)"
++        );
+         #[cfg(feature = "diagnostics")]
+         larp_gpu::on_report(stats::report);
+     });
+@@ -606,13 +644,17 @@ fn depth_now() -> (usize, usize) {
+ fn work(scheduler: &'static Scheduler) {
+     crate::modules::placement::bind_background_ecores(true);
+     #[cfg(windows)]
+-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
+-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
+-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
++    // SAFETY: pseudo-handle is valid for the current thread; keep decompression level with
++    // the list translators so Windows never starves world/map streaming behind game threads
++    // on 6C/12T CPUs (#185, [`worker_priority`]), while audio workers stay protected at
++    // HIGHEST / TIME_CRITICAL.
+     unsafe {
+         windows_sys::Win32::System::Threading::SetThreadPriority(
+             windows_sys::Win32::System::Threading::GetCurrentThread(),
+-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
++            worker_priority(
++                larp_gpu::list::translator_priority(),
++                std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(),
++            ),
+         );
+     }
+     let mut lanes = scheduler.lock();
+@@ -1766,6 +1808,29 @@ mod queue_tests {
+         assert_eq!(full, [0xA5; 4]);
+     }
+ 
++    /// The title stands where it submitted until its batch's status entry is
++    /// written, so a worker taken off its processor in the middle of a
++    /// request holds the title's streaming: the workers are level with the
++    /// list translators, whatever those run at.
++    #[test]
++    fn a_storage_worker_is_never_under_the_list_translators() {
++        const NORMAL: i32 = 0;
++        const ABOVE_NORMAL: i32 = 1;
++        const HIGHEST: i32 = 2;
++        // As released: the translators above normal, and the workers with them.
++        assert_eq!(worker_priority(ABOVE_NORMAL, None), ABOVE_NORMAL);
++        for translators in [NORMAL, ABOVE_NORMAL, HIGHEST] {
++            assert_eq!(worker_priority(translators, None), translators);
++        }
++        // Never under normal, where they were before the translators rose.
++        assert_eq!(worker_priority(-1, None), NORMAL);
++        // The switch back to normal, and a word that is not one.
++        for normal in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
++            assert_eq!(worker_priority(ABOVE_NORMAL, Some(normal)), NORMAL);
++        }
++        assert_eq!(worker_priority(ABOVE_NORMAL, Some("high")), ABOVE_NORMAL);
++    }
++
+     #[test]
+     fn dstorage_workers_are_capped_by_installed_memory() {
+         assert_eq!(streaming_workers(12, 12, 0), 2);

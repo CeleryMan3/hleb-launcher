@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:03:05 +0200
+Subject: [PATCH 61/63] vodka #1225: blocky sun shadows on faces, stale sky
+ tiles in fog
+
+---
+ crates/larp-shader/src/emit/bitcode.rs        |  17 +-
+ crates/larp-shader/src/emit/bitcode/opt.rs    |  23 +++
+ crates/larp-shader/src/emit/by_hash.rs        |  21 ++
+ .../src/emit/by_hash/fog_tile_bounds.rs       |  22 ++
+ .../src/emit/by_hash/fog_tile_guard.rs        |   6 +
+ crates/larp-shader/src/emit/lower.rs          |  25 ++-
+ crates/larp-shader/src/lib.rs                 |   2 +
+ crates/larp-shader/tests/fog_tile_bounds.rs   | 195 ++++++++++++++++++
+ 8 files changed, 306 insertions(+), 5 deletions(-)
+ create mode 100644 crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs
+ create mode 100644 crates/larp-shader/src/emit/by_hash/fog_tile_guard.rs
+ create mode 100644 crates/larp-shader/tests/fog_tile_bounds.rs
+
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index 709893c4..8536b4f1 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -146,6 +146,19 @@ pub(crate) enum Bin {
+     And = 10,
+     Or = 11,
+     Xor = 12,
++    /// Never fused or given `fast` flags.
++    ExactAdd = 16,
++    ExactMul = 18,
++}
++
++impl Bin {
++    fn code(self) -> u64 {
++        match self {
++            Bin::ExactAdd => Bin::Add as u64,
++            Bin::ExactMul => Bin::Mul as u64,
++            op => op as u64,
++        }
++    }
+ }
+ 
+ /// `atomicrmw` operations.
+@@ -1437,9 +1450,9 @@ impl Module {
+                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                         {
+-                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
++                            w.record(2, &[rel(*a), rel(*b), op.code(), 0x1f]);
+                         } else {
+-                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
++                            w.record(2, &[rel(*a), rel(*b), op.code()]);
+                         }
+                     }
+                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 57cfeb5f..a52ddb64 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -13093,6 +13093,29 @@ mod pr3145_tests {
+         assert_eq!(raw_loads, 2, "initial load + coalesced 2-dword load at x");
+     }
+ 
++    #[test]
++    fn exact_multiply_adds_are_never_fused_or_fast() {
++        let count = |mul: Bin, add: Bin| {
++            let mut s = crate::emit::shader::Shader::new(false);
++            let b = s.entry;
++            let f32t = s.t.f32;
++            let ptr = s.m.global("in", f32t, 3);
++            let [a, x, c] = std::array::from_fn(|_| s.m.load(b, ptr));
++            let m = s.m.bin(b, mul, a, x);
++            let r = s.m.bin(b, add, m, c);
++            s.m.store(b, ptr, r);
++            s.m.terminate(b, Term::Ret);
++            s.m.set_fast_fp(true);
++            s.m.set_allow_fmad_contract(true);
++            s.m.optimise(super::ALL);
++            let V::Inst(r) = r else { unreachable!() };
++            matches!(s.m.insts[r as usize].op, Op::Call(..))
++        };
++        assert!(count(Bin::Mul, Bin::Add), "the plain pair is fused: the test sees the pass");
++        assert!(!count(Bin::ExactMul, Bin::ExactAdd));
++        assert_eq!((Bin::ExactAdd.code(), Bin::ExactMul.code()), (0, 2));
++    }
++
+     #[test]
+     fn selective_fast_fp_preserves_sv_position_and_contracts_shading() {
+         let mut s = crate::emit::shader::Shader::new(false);
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index a79fcf61..f0ce54e4 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -57,6 +57,26 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
+ /// of the program in [`CODE`]: see the comment of the first.
+ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
+ 
++/// `LARP_FOG_TILE_BOUNDS` (on unless `=0`).
++const FOG_TILE_BOUNDS: &[Code] = include!("by_hash/fog_tile_bounds.rs");
++const FOG_TILE_GUARD: &[u32] = include!("by_hash/fog_tile_guard.rs");
++
++fn fog_tile_bounds() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_FOG_TILE_BOUNDS").is_none_or(|v| v != "0"))
++}
++
++/// Programs whose `v_mad_f32`/`v_mac_f32` also stay unfused with `LARP_FMA_SPLIT`.
++const TILED_SHADOWS: &[u64] = &[
++    0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27, 0x65de113e23fa4fdd,
++    0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7, 0x240cb516c1af0bc3, 0xb4b0427232707598,
++    0xabd7a22106898c66, 0xd7db57731ada919b, 0x804b342cb4b9d1e9,
++];
++
++pub(super) fn tiled_shadow() -> bool {
++    TILED_SHADOWS.contains(&current_hash())
++}
++
+ const S_NOP: u32 = 0xBF80_0000;
+ 
+ /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
+@@ -67,6 +87,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+ 
+ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+     CODE.iter()
++        .chain(FOG_TILE_BOUNDS.iter().filter(|_| fog_tile_bounds()))
+         .filter(|r| r.every_host || super::host_uses_wave32())
+         .filter(move |r| r.len == len && r.fnv == fnv)
+ }
+diff --git a/crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs b/crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs
+new file mode 100644
+index 00000000..43e47bfd
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs
+@@ -0,0 +1,22 @@
++// The entries of `by_hash::FOG_TILE_BOUNDS`. From larpcity/larp PR #2998 (GPL-3.0-or-later).
++&[
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x708, to: 0x718,
++        words: &[
++            0xBF88_002A,              // s_cbranch_execz 0x7b4 (same exit, after the last barrier)
++            0xF424_0318, 0xFA00_0B90, // s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90
++            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
++        ],
++    },
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x750, to: 0x75c,
++        words: FOG_TILE_GUARD,
++    },
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x76c, to: 0x780,
++        words: &[
++            0xD501_0002, 0x0011_0081, // v_cndmask_b32 v2, 1, 0, s4 (fold the list-select XOR)
++            0xD76F_0000, 0x0415_2100, // v_lshl_or_b32 v0, v0, 16, v5 (pack x:y)
++            0x7E02_0280,              // v_mov_b32 v1, 0 (unused output channel)
++        ],
++    },
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x798, to: 0x79c,
++        words: &[0x9304_0D0C] }, // s_mul_i32 s4, s12, s13 (the list stride)
++]
+diff --git a/crates/larp-shader/src/emit/by_hash/fog_tile_guard.rs b/crates/larp-shader/src/emit/by_hash/fog_tile_guard.rs
+new file mode 100644
+index 00000000..e5eef46f
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/fog_tile_guard.rs
+@@ -0,0 +1,6 @@
++// From larpcity/larp PR #2998 (GPL-3.0-or-later).
++&[
++    0x7DA8_000C, // v_cmpx_gt_u32 s12, v0 (x < width)
++    0x7DA8_0A0D, // v_cmpx_gt_u32 s13, v5 (y < height)
++    0xBF88_0016, // s_cbranch_execz 0x7b4 (exit before the atomic and store)
++]
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 4482ee2f..83ebc661 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -3520,6 +3520,12 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
+         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+ }
+ 
++/// `LARP_FMA_SPLIT` (on unless `=0`).
++fn fma_split() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_FMA_SPLIT").is_none_or(|v| v != "0"))
++}
++
+ impl<'a> Lower<'a> {
+     fn new(
+         x: &'a Parts<'a>,
+@@ -5931,6 +5937,15 @@ impl<'a> Lower<'a> {
+         self.s.m.select(c, zeros, signed, r)
+     }
+ 
++    fn fused(&mut self, a: V, b: V, c: V) -> V {
++        // Only where the squares were seen: a split pair costs the card two instructions.
++        if !fma_split() || !super::by_hash::tiled_shadow() {
++            return self.fmad(a, b, c);
++        }
++        let m = self.s.m.bin(self.cur, Bin::ExactMul, a, b);
++        self.s.m.bin(self.cur, Bin::ExactAdd, m, c)
++    }
++
+     fn fmad(&mut self, a: V, b: V, c: V) -> V {
+         self.s.op(
+             self.cur,
+@@ -11659,9 +11674,8 @@ impl<'a> Lower<'a> {
+                 float(self, r)
+             }
+             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
+-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
+                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+-                let r = self.fmad(a, bb, cc);
++                let r = self.fused(a, bb, cc);
+                 float(self, r)
+             }
+             "v_div_scale_f32" => {
+@@ -11827,7 +11841,8 @@ impl<'a> Lower<'a> {
+                     }
+                 };
+                 let r = match name {
+-                    "v_fmac_f32" => self.fmad(a, bb, acc),
++                    "v_fmac_f32" => self.fused(a, bb, acc),
++                    "v_mac_f32" if fma_split() && super::by_hash::tiled_shadow() => self.fused(a, bb, acc),
+                     // Keep `v_mac_f32` / `v_mac_legacy_f32` unfused (`fmul` + `fadd`),
+                     // matching RDNA2 hardware semantics. Turning unfused MAC into DXIL
+                     // `FMad` breaks 1-ULP `SV_Position` invariance between depth prepass
+@@ -11847,6 +11862,10 @@ impl<'a> Lower<'a> {
+             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
+                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                 let legacy = name == "v_mad_legacy_f32";
++                if !legacy && fma_split() && super::by_hash::tiled_shadow() {
++                    let r = self.fused(a, bb, cc);
++                    return float(self, r);
++                }
+                 // Keep unfused RDNA2 `v_mad_*` as separate `fmul` + `fadd` to preserve
+                 // bit-exact `SV_Position` invariance across depth prepass / G-buffer passes.
+                 let m = if legacy {
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index ed1e13aa..59a05e29 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -56,6 +56,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/bitcode/opt.rs"),
+         include_str!("emit/bitcode/pairs.rs"),
+         include_str!("emit/by_hash.rs"),
++        include_str!("emit/by_hash/fog_tile_guard.rs"),
+         include_str!("emit/container.rs"),
+         include_str!("emit/counted.rs"),
+         include_str!("emit/f16native.rs"),
+@@ -103,6 +104,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_CLASSIFIER_UINT",
+     "LARP_COHERENT_VIEWS",
+     "LARP_F16_NATIVE",
++    "LARP_FMA_SPLIT",
+     "LARP_HEAP_FIRST_LANE",
+     "LARP_INTERP_HIGH_HALF",
+     "LARP_LOOP_REPORT",
+diff --git a/crates/larp-shader/tests/fog_tile_bounds.rs b/crates/larp-shader/tests/fog_tile_bounds.rs
+new file mode 100644
+index 00000000..da4be242
+--- /dev/null
++++ b/crates/larp-shader/tests/fog_tile_bounds.rs
+@@ -0,0 +1,195 @@
++// From larpcity/larp PR #2998 (GPL-3.0-or-later).
++use larp_shader::gfx10::{self, Fields, Operand};
++
++const GUARD: &[u32] = include!("../src/emit/by_hash/fog_tile_guard.rs");
++
++fn bounds_compares() -> [(usize, usize); 2] {
++    let end = 0x7b4 - 0x750;
++    let mut code = vec![0xbf81_0000_u32; end / 4 + 1];
++    code[..GUARD.len()].copy_from_slice(GUARD);
++    let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
++    let ins = gfx10::decode(&bytes).unwrap();
++    assert_eq!(ins.len(), 5);
++    assert_eq!(ins[2].name(), Some("s_cbranch_execz"));
++    assert_eq!(ins[3].offset, GUARD.len() * 4);
++    assert_eq!(ins[4].offset, end);
++
++    std::array::from_fn(|i| {
++        assert_eq!(ins[i].name(), Some("v_cmpx_gt_u32"));
++        let Fields::Valu(operands) = ins[i].fields(false) else {
++            panic!("expected a vector compare");
++        };
++        let [Operand::Scalar { code, .. }, Operand::Vector { reg, .. }] = operands.src[..] else {
++            panic!("expected a scalar dimension and a vector coordinate");
++        };
++        let dimension = match code {
++            12 => 0, // width
++            13 => 1, // height
++            _ => panic!("unexpected dimension register s{code}"),
++        };
++        let coordinate = match reg {
++            0 => 0, // x
++            5 => 1, // y
++            _ => panic!("unexpected coordinate register v{reg}"),
++        };
++        (dimension, coordinate)
++    })
++}
++
++fn append_lanes(
++    compares: [(usize, usize); 2],
++    size: [u32; 2],
++    tiles: [[u32; 2]; 4],
++) -> Option<[bool; 4]> {
++    let mut exec = [true; 4];
++    for (dimension, coordinate) in compares {
++        for (active, tile) in exec.iter_mut().zip(tiles) {
++            *active &= size[dimension] > tile[coordinate];
++        }
++    }
++    exec.contains(&true).then_some(exec)
++}
++
++#[test]
++fn partial_fog_groups_only_reserve_visible_tiles() {
++    const SIZES: [u32; 5] = [1, 2, 159, 160, 161];
++    let compares = bounds_compares();
++    for width in SIZES {
++        for height in SIZES {
++            let size = [width, height];
++            for axis in 0..2 {
++                let n = size[axis];
++                for split in [0, 1, 2, n.saturating_sub(1), n, n + 1] {
++                    let mut lists = [Vec::new(), Vec::new()];
++                    for y in (0..height + 2).step_by(2) {
++                        for x in (0..width + 2).step_by(2) {
++                            let tiles = [[x, y], [x + 1, y], [x, y + 1], [x + 1, y + 1]];
++                            let Some(exec) = append_lanes(compares, size, tiles) else {
++                                continue;
++                            };
++                            for (active, tile) in exec.into_iter().zip(tiles) {
++                                if active {
++                                    let class = usize::from(tile[axis] < split);
++                                    lists[class].push(tile);
++                                }
++                            }
++                        }
++                    }
++                    assert_eq!(lists[1].len(), (split.min(n) * size[1 - axis]) as usize);
++                    let mut seen = vec![false; (width * height) as usize];
++                    for [x, y] in lists.into_iter().flatten() {
++                        assert!(
++                            x < width && y < height,
++                            "tile ({x},{y}) outside {width}x{height}"
++                        );
++                        let slot = &mut seen[(y * width + x) as usize];
++                        assert!(!*slot, "duplicate tile ({x},{y}) in {width}x{height}");
++                        *slot = true;
++                    }
++                    assert!(
++                        seen.iter().all(|&present| present),
++                        "missing tile in {width}x{height}"
++                    );
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn fog_guard_checks_unsigned_coordinates_before_append() {
++    let compares = bounds_compares();
++    for axis in 0..2 {
++        let tiles_at = |values: [u32; 4]| {
++            values.map(|value| {
++                let mut tile = [0, 0];
++                tile[axis] = value;
++                tile
++            })
++        };
++        assert_eq!(
++            append_lanes(
++                compares,
++                [160, 160],
++                tiles_at([159, 160, u32::MAX, 1 << 31])
++            ),
++            Some([true, false, false, false])
++        );
++
++        for (bound, coords, expected) in [
++            (0, [0, 1, 1 << 31, u32::MAX], None),
++            (
++                1 << 31,
++                [i32::MAX as u32, 1 << 31, u32::MAX - 1, u32::MAX],
++                Some([true, false, false, false]),
++            ),
++            (
++                u32::MAX,
++                [i32::MAX as u32, 1 << 31, u32::MAX - 1, u32::MAX],
++                Some([true, true, true, false]),
++            ),
++        ] {
++            let mut size = [1, 1];
++            size[axis] = bound;
++            assert_eq!(append_lanes(compares, size, tiles_at(coords)), expected);
++        }
++    }
++}
++
++#[test]
++fn largest_fog_grid_keeps_both_lists_addressable() {
++    const D3D12_TEXTURE_AXIS: u32 = 16_384;
++    let axis = D3D12_TEXTURE_AXIS.div_ceil(8);
++    let last = axis - 1;
++    let tiles = [[last, last], [axis, last], [last, axis], [u32::MAX, last]];
++    assert_eq!(
++        append_lanes(bounds_compares(), [axis, axis], tiles),
++        Some([true, false, false, false])
++    );
++
++    let axis = i32::try_from(axis).unwrap();
++    let stride = axis.checked_mul(axis).unwrap();
++    assert_eq!(stride, 4_194_304);
++    assert_eq!(stride.checked_add(stride - 1), Some(8_388_607));
++}
++
++/// Runs only with `LARP_CREATED_SHADERS` set to a local `created-shaders.bin`.
++#[test]
++fn fog_early_exits_skip_no_barrier() {
++    const LEN: usize = 2240;
++    const FNV: u64 = 0x344d_95a2_00f6_26b7;
++    let Some(path) = std::env::var_os("LARP_CREATED_SHADERS") else {
++        return;
++    };
++    let file = std::fs::read(path).unwrap();
++    assert_eq!(&file[..8], b"VICPSHD1");
++    let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
++    let mut at = 8;
++    let mut code = None;
++    while code.is_none() && at + 4 <= file.len() {
++        let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
++        let Some(container) = file.get(at + 4..at + 4 + len) else { break };
++        at += 4 + len;
++        let Some(dxil) = larp_shader::Container::parse(container).ok().and_then(|c| c.part(larp_shader::FourCC::DXIL).map(|p| p.data.to_vec()))
++        else {
++            continue;
++        };
++        code = larp_shader::native_programs(&dxil)
++            .unwrap_or_default()
++            .into_iter()
++            .map(|p| p.code)
++            .find(|c| c.len() == LEN && fnv(c) == FNV);
++    }
++    let Some(code) = code else {
++        eprintln!("fog tile bounds: the program is not in that file, not checked");
++        return;
++    };
++    let skipped = |i: &&gfx10::Instruction| (0x708..0x7b4).contains(&i.offset);
++    let ins = gfx10::decode(&code).unwrap();
++    for i in ins.iter().filter(skipped) {
++        eprintln!("{:#05x} {}", i.offset, i.text(false));
++    }
++    assert!(ins.iter().filter(skipped).all(|i| !i.name().is_some_and(|n| n.contains("barrier"))));
++    assert!(code[0x708..0x7b4].chunks(4).all(|w| u32::from_le_bytes(w.try_into().unwrap()) >> 16 != 0xbf8a));
++    assert!(GUARD.iter().all(|w| w >> 16 != 0xbf8a));
++}

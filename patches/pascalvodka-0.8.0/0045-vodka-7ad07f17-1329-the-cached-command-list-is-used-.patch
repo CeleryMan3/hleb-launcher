@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CeleryMan3 <CeleryMan3@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:37:42 +0530
+Subject: [PATCH 45/63] vodka 7ad07f17 (#1329): the cached command list is used
+ for ray tracing, resolves and indirect budgets
+
+---
+ crates/larp-gpu/src/host.rs | 10 +++-------
+ crates/larp-gpu/src/list.rs |  9 +++------
+ crates/larp-gpu/src/rt.rs   | 10 +++-------
+ 3 files changed, 9 insertions(+), 20 deletions(-)
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 4f717806..b1a50b20 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2425,8 +2425,8 @@ fn mark_fields(dirty: &std::sync::atomic::AtomicU16, bits: u16) {
+ /// it (`crate::allocators`).
+ pub(crate) struct HostList {
+     pub(crate) list: ID3D12GraphicsCommandList,
+-    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
+-    /// (`crate::barriers`): cast once when the list is made.
++    /// Queried once at construction. Use this for Barrier and inherited
++    /// recording methods instead of querying earlier list versions again.
+     pub(crate) list7: ID3D12GraphicsCommandList7,
+     /// True when this host list is backed by a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+     /// allocator (`LARP_ASYNC_COMPUTE=1`).
+@@ -13557,7 +13557,6 @@ impl HostList {
+     /// atomics, at least two in a row for every clamp; in mapped memory on
+     /// a card of its own each of them crosses the bus.
+     fn make_card_budget(&self) -> Option<ID3D12Resource> {
+-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+         name(&buffer, || "indirect budget".to_owned());
+         Some(buffer)
+@@ -13567,9 +13566,6 @@ impl HostList {
+     /// copy of the budget: common, written as a copy, then left for
+     /// unordered access until the list closes ([`HostList::card_budget_out`]).
+     fn zero_card_budget(&self, card: &ID3D12Resource) {
+-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+-            return;
+-        };
+         // SAFETY: a live buffer.
+         let at = unsafe { card.GetGPUVirtualAddress() };
+         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+@@ -13584,7 +13580,7 @@ impl HostList {
+                 D3D12_RESOURCE_STATE_COMMON,
+                 D3D12_RESOURCE_STATE_COPY_DEST,
+             )]);
+-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
++            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+             self.list.ResourceBarrier(&[transition(
+                 card,
+                 D3D12_RESOURCE_STATE_COPY_DEST,
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 7bb78084..035717e0 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1737,11 +1737,8 @@ extern "system" fn resolve(
+         )
+     {
+         use windows::Win32::Foundation::RECT;
+-        use windows::Win32::Graphics::Direct3D12::{
+-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+-        };
++        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
+         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+-        use windows::core::Interface;
+         const RESOLVE_DEST: u32 = 0x1000;
+         const RESOLVE_SOURCE: u32 = 0x2000;
+         if unlike(dst, src) {
+@@ -1761,7 +1758,7 @@ extern "system" fn resolve(
+             if (a.Width, a.Height) == (b.Width, b.Height) {
+                 list.list
+                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
+-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
++            } else {
+                 // The console clips a larger source to the destination.
+                 let rect = RECT {
+                     left: 0,
+@@ -1769,7 +1766,7 @@ extern "system" fn resolve(
+                     right: a.Width.min(b.Width) as i32,
+                     bottom: a.Height.min(b.Height) as i32,
+                 };
+-                list1.ResolveSubresourceRegion(
++                list.list7.ResolveSubresourceRegion(
+                     to,
+                     dst_sub,
+                     0,
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 0d5998d3..886e6f9f 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -597,7 +597,6 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
+         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
+     let list = host.new_list().ok()?;
+-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+     // SAFETY: an open list of ours and live buffers.
+     unsafe {
+         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+@@ -606,7 +605,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
+             SourceAccelerationStructureData: 0,
+             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+         };
+-        l4.BuildRaytracingAccelerationStructure(&desc, None);
++        list.list7.BuildRaytracingAccelerationStructure(&desc, None);
+     }
+     list.note_gpu_work();
+     list.keep(&scratch);
+@@ -2746,10 +2745,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+         let from_indices = from.indices.clone();
+         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+-            gone(m, dest);
+-            return;
+-        };
++        let l4: &ID3D12GraphicsCommandList4 = &l.list7;
+         // Sizing and recording take separate map locks. Never use a replacement
+         // source with a destination sized for the previous structure.
+         if from.gpu != source_gpu
+@@ -3614,7 +3610,7 @@ mod indexed_table_tests {
+ /// [`record`] on the host list `l`; whether a pass of ours ran.
+ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
+-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
++    let l4: &ID3D12GraphicsCommandList4 = &l.list7;
+     place_transforms(l, &mut jobs);
+     if jobs.is_empty() {
+         return false;
