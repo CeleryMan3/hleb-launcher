@@ -52,11 +52,13 @@
 #include <deque>
 #include <functional>
 #include <optional>
+#include <tuple>
 #include <memory>
 #include "optimizer_core.hpp"
 #include "compare_core.hpp"
 #include "diagnose_core.hpp"
 #include "pcparts.hpp"
+#include "servers_core.hpp"
 #include "../../third_party/miniz/miniz.h"
 
 namespace
@@ -3134,10 +3136,10 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
     }
 
     // --- Main menu ----------------------------------------------------------
-    enum class Screen { Menu, Settings };
+    enum class Screen { Menu, Settings, Servers };
 
     Screen g_screen = Screen::Menu;
-    RECT g_tiles[4]{};
+    RECT g_tiles[4]{};   // 0 Play, 2 Servers, 3 Settings (1 unused)
     Anim g_tileAnim[4];
     int g_tileFocus = 0, g_rightFocus = 3;
 
@@ -3149,16 +3151,18 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         switch (i)
         {
         case 0: return g_hasSave ? T(L"Continue", L"Continuer") : T(L"New game", L"Nouvelle partie");
+        case 2: return T(L"Servers", L"Serveurs");
         default: return T(L"Settings", L"Paramètres");
         }
     }
 
     std::wstring TileSub(int i)
     {
-        return i == 3 ? T(L"Graphics, controls, saves", L"Graphismes, contrôles, sauvegardes") : L"";
+        return i == 2 ? T(L"Play with others on AmericasM", L"Jouez à plusieurs sur AmericasM")
+             : i == 3 ? T(L"Graphics, controls, saves", L"Graphismes, contrôles, sauvegardes") : L"";
     }
 
-    // The menu: the big gold card (play) and a quiet one (Settings, with what is set now).
+    // The menu: the big gold card (play) and two quiet ones (Servers; Settings, with what is set now).
     // The one chosen has a cream ring around it; nothing is lit, blurred or shaded.
     void PaintMenu(HDC dc)
     {
@@ -3185,6 +3189,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             const int x = (big.left + big.right - w) / 2, y = big.top + 56;
             DrawAlpha(dc, RECT{ x, y, x + w, y + h }, g_loafDark);
         }
+        card(2, kSurface, kCream, kDim, g_font.play, TileSub(2));
         const RECT set = card(3, kSurface, kCream, kDim, g_font.play, TileSub(3));
         // What Play uses now.
         const std::pair<const wchar_t*, std::wstring> facts[] = {
@@ -3192,7 +3197,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             { T(L"Graphics", L"Graphismes"), g_auto ? std::wstring(T(L"Set by Hleb", L"Choisis par Hleb")) : std::wstring(T(L"Set by you", L"Choisis par vous")) },
             { T(L"Save game", L"Sauvegarde"), RowValue(Row{ RowKind::SaveSlot }) },
         };
-        int y = set.top + 32;
+        int y = set.top + 24;
         for (const auto& [name, value] : facts)
         {
             SelectObject(dc, g_font.tiny);
@@ -3200,20 +3205,26 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             SelectObject(dc, g_font.row);
             PlainText(dc, value.empty() ? T(L"None found", L"Aucun trouvé") : value, RECT{ set.left + 32, y + 20, set.right - 32, y + 48 },
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kCream);
-            y += 72;
+            y += 64;
         }
     }
+
+#include "servers.inc"
 
     // --- Layout (the window is a fixed 1200 x 675, scaled as the screen is) -----------------------------------------
     void Layout()
     {
         g_tiles[0] = { kMargin48, 112, 776, 584 };
-        g_tiles[3] = { 800, 112, kWidth - kMargin48, 584 };
+        g_tiles[2] = { 800, 112, kWidth - kMargin48, 236 };
+        g_tiles[3] = { 800, 260, kWidth - kMargin48, 584 };
         // Settings, three columns between the margins: the sections, their rows, what the chosen row does.
         g_settingsTabs = { kMargin48, 112, 248, 584 };
         g_list = { 272, 118, 800, 118 + 10 * kRowH };
         g_track = { 806, 118, 810, 118 + 10 * kRowH };
         g_info = { 840, 112, kWidth - kMargin48, 584 };
+        // Servers: the same, with the list where the sections are too.
+        g_serverList = { kMargin48, g_list.top, g_list.right, g_list.bottom };
+        g_serverJoin = { g_info.left, g_info.bottom - 56, g_info.right, g_info.bottom };
     }
 
     void ShowScreen(HWND hwnd, Screen s);
@@ -3248,6 +3259,10 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             PaintSettings(dc);
             if (!NoticeOpen())
                 DrawHints(dc, client, nullptr, T(L"Back", L"Retour"));
+            break;
+        case Screen::Servers:
+            if (const wchar_t* ok = PaintServers(dc); !NoticeOpen())
+                DrawHints(dc, client, ok, T(L"Back", L"Retour"));
             break;
         }
         if (NoticeOpen())
@@ -3321,11 +3336,11 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             }
         };
         g_screen = Screen::Menu;
-        for (int focus : { 0, 3 })
+        for (int focus : { 0, 2, 3 })
         {
             g_tileFocus = focus;
             settle(g_tileAnim, 4, focus);
-            Snap(hwnd, dir, focus == 0 ? L"menu" : L"menu-settings");
+            Snap(hwnd, dir, focus == 0 ? L"menu" : focus == 2 ? L"menu-servers" : L"menu-settings");
         }
         ShowScreen(hwnd, Screen::Settings);
         if (g_rows.size() > 3)
@@ -3342,6 +3357,26 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                         g_rowAnim[i].hover = static_cast<int>(i) == g_rowFocus ? 1.0f : 0.0f;
                     Snap(hwnd, dir, (L"settings-" + TabName(t)).c_str());
                 }
+        // Servers on a made-up list: AmericasM installed, not installed, and no answer.
+        g_screen = Screen::Servers;
+        {
+            const std::string id = "cta:00000000000000000000000000000000";
+            g_servers = { { id, L"A busy server", L"What the people who run it wrote about it.", L"freeroam, en", 64, 64, false },
+                          { id, L"A server with a whitelist and a name that is a good deal longer than its row has room for, as some are", L"", L"rp, de", 12, 32, true },
+                          { id, L"An empty server", L"", L"", 0, 16, false } };
+        }
+        g_serversState = ServersState::Ready;
+        for (const auto& [name, installed, focus] : { std::tuple{ L"servers", true, 0 }, std::tuple{ L"servers-get", false, 1 } })
+        {
+            g_hasAmericasM = installed;
+            FocusServer(focus);
+            Snap(hwnd, dir, name);
+        }
+        g_servers.clear();
+        g_serversState = ServersState::Failed;
+        FocusServer(0);
+        Snap(hwnd, dir, L"servers-failed");
+        g_serversState = ServersState::Unknown;
         g_screen = Screen::Menu;
         for (const auto& [name, notice] : notices::All())
         {
@@ -3452,6 +3487,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             LoadSettingsIni();
             BuildRows();
         }
+        else if (s == Screen::Servers)
+            OpenServers();
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
@@ -3460,6 +3497,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
         switch (i)
         {
         case 0: Play(hwnd); break;
+        case 2: ShowScreen(hwnd, Screen::Servers); break;
         default: ShowScreen(hwnd, Screen::Settings); break;
         }
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -3482,7 +3520,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             InvalidateRect(hwnd, nullptr, FALSE);
             return;
         }
-        if (act == Act::PrevTab || act == Act::NextTab)
+        if (g_screen != Screen::Servers && (act == Act::PrevTab || act == Act::NextTab))
         {
             InvalidateRect(hwnd, nullptr, FALSE);
             return;
@@ -3494,6 +3532,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 g_tileFocus = 0;
             else if (act == Act::Right && g_tileFocus == 0)
                 g_tileFocus = g_rightFocus;
+            else if ((act == Act::Up || act == Act::Down) && g_tileFocus != 0)
+                g_tileFocus = g_rightFocus = act == Act::Up ? 2 : 3;
             else if (act == Act::Ok)
                 ActivateTile(hwnd, g_tileFocus);
             else if (act == Act::Back)
@@ -3520,6 +3560,16 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 g_screen = Screen::Menu;
                 g_tileFocus = 3;
             }
+            break;
+        case Screen::Servers:
+            if (act == Act::Back)
+            {
+                g_status.clear();
+                g_screen = Screen::Menu;
+                g_tileFocus = 2;
+            }
+            else
+                ServerAct(hwnd, act);
             break;
         }
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -3564,6 +3614,8 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                 if (PtInRect(&r, pt))
                     return true;
             return RowAt(pt) >= 0 || PtInRect(&g_track, pt);
+        case Screen::Servers:
+            return OverServers(pt);
         default:
             return false;
         }
@@ -3672,7 +3724,7 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&tme);
             if (g_dragThumb)
-                ScrollTo(pt.y);
+                g_screen == Screen::Servers ? ScrollServersTo(pt.y) : ScrollTo(pt.y);
             else
                 HoverAt(pt);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -3682,6 +3734,11 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             if (g_screen == Screen::Settings)
             {
                 g_scroll = std::clamp(g_scroll - GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA * 3, 0, MaxScroll());
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            else if (g_screen == Screen::Servers)
+            {
+                g_serverScroll = std::clamp(g_serverScroll - GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA * 3, 0, ServerMaxScroll());
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -3704,6 +3761,13 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             {
                 g_dragThumb = true;
                 ScrollTo(pt.y);
+                return 0;
+            }
+            if (g_screen == Screen::Servers && ServerMaxScroll() > 0 && PtInRect(&g_track, pt))
+            {
+                g_dragThumb = true;
+                ScrollServersTo(pt.y);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             HoverAt(pt);
@@ -3769,6 +3833,9 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
                         ChangeRow(hwnd, row, pt.x >= v.right - 46 && pt.x < v.right - 20 ? -1 : 1);   // on the left arrow: back
                 }
                 break;
+            case Screen::Servers:
+                ServerClick(hwnd, pt);
+                break;
             default:
                 break;
             }
@@ -3789,6 +3856,15 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             return 0;
         case WM_KEYDOWN:
             UsingPad(hwnd, false);
+            if (g_screen == Screen::Servers && !NoticeOpen() && (wp == VK_F5 || wp == VK_PRIOR || wp == VK_NEXT || wp == VK_HOME || wp == VK_END))
+            {
+                if (wp == VK_F5)
+                    LoadServers();
+                else
+                    FocusServer(wp == VK_HOME ? 0 : wp == VK_END ? ServerCount() : static_cast<int>(g_serverFocus) + (wp == VK_PRIOR ? -ServerRows() : ServerRows()));
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (wp == VK_TAB)
                 wp = (GetKeyState(VK_SHIFT) & 0x8000) ? VK_UP : VK_DOWN;
             else if (wp == VK_SPACE)
@@ -3796,6 +3872,10 @@ std::wstring EmuTitle(const std::wstring& folder);   // "pascalvodka-0.7.8" -> "
             else if (wp == VK_BACK && g_screen != Screen::Menu)
                 wp = VK_ESCAPE;
             OnAct(hwnd, KeyAct(wp));
+            return 0;
+        case kServersChanged:
+            ServersArrived();
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case kEmuChanged:
             InvalidateRect(hwnd, nullptr, FALSE);
